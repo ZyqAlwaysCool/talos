@@ -1,411 +1,538 @@
-"""Agent 脚手架生成器 — 在已有项目中创建 Agent 骨架."""
+"""Agent 脚手架生成器 — 在 V2 项目中按统一域拓扑生成新 Agent 骨架。"""
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from rich.console import Console
 
 console = Console()
 
-# 「talos create agent」生成的是 biz/<name>/handlers/ 结构，接入统一路由体系。
-# 旧模板（router.py + service.py + constants.py）已废弃。
+VALID_AGENT_TYPES = frozenset({"simple", "workflow"})
+VALID_QUEUE_NAMES = frozenset({"interactive", "batch"})
+_NON_ALNUM_RE = re.compile(r"[^a-zA-Z0-9]+")
 
-AGENT_DOMAIN_INIT_TEMPLATE = '''"""
-Description:
-Author:
-Date:
-"""
+AGENT_SCHEMAS_TEMPLATE = '''"""{agent_snake} 业务域的边界输入、输出与查询模型。"""
 
 from __future__ import annotations
 
-from agents.infra.registry import AppRegistries
-from core.task.base.storage_backend import StorageBackend
-
-{agent_upper}_TASK = "{agent_snake}"
-
-
-def register(registries: AppRegistries, storage: StorageBackend | None = None) -> None:
-    from agents.biz.{agent_snake}.handlers import (
-        {agent_pascal}TaskCreateHandler,
-        {agent_pascal}TaskQueryHandler,
-        {agent_pascal}TaskThinkingResolver,
-    )
-    registries.create.register({agent_upper}_TASK, {agent_pascal}TaskCreateHandler())
-    registries.query.register({agent_upper}_TASK, {agent_pascal}TaskQueryHandler())
-    registries.thinking.register(
-        {agent_upper}_TASK, {agent_pascal}TaskThinkingResolver(storage=storage)
-    )
-'''
-
-AGENT_SCHEMAS_TEMPLATE = '''"""
-Description:
-Author:
-Date:
-"""
-
-from __future__ import annotations
+from typing import Any
 
 from pydantic import BaseModel, Field
 
 
-class {agent_pascal}CreateRequest(BaseModel):
-    """创建{agent_name}任务请求。"""
-    text: str = Field(..., description="待处理的文本")
-    options: dict = Field(default_factory=dict, description="可选的额外参数")
+class {agent_pascal}TaskMetadata(BaseModel):
+    """创建边界校验后的 {agent_snake} 任务元数据。"""
+
+    text: str = Field(..., min_length=1, description="待处理输入内容")
+    options: dict[str, Any] = Field(default_factory=dict, description="可选业务参数")
+    enable_thinking_stream: bool = Field(default=True, description="是否开启思维链流式推送")
 
 
-class {agent_pascal}QueryResponseData(BaseModel):
-    """查询{agent_name}任务响应数据。"""
-    task_id: str = Field(..., description="任务ID")
-    task_status: str = Field(..., description="任务状态")
-    failed_reason: str = Field(default="", description="失败原因")
-    result: dict = Field(default_factory=dict, description="任务结果")
+class {agent_pascal}Result(BaseModel):
+    """{agent_snake} 任务结构化执行输出。"""
+
+    summary: str = Field(..., description="处理结果摘要")
+    details: dict[str, Any] = Field(default_factory=dict, description="结构化结果明细")
+
+
+class {agent_pascal}QueryDetail(BaseModel):
+    """{agent_snake} 统一查询接口响应详情。"""
+
+    task_id: str
+    task_status: str
+    progress: int = 0
+    failed_reason: str = ""
+    result: dict[str, Any] = Field(default_factory=dict)
+    workflow_nodes: list[dict[str, Any]] = Field(default_factory=list)
+    workflow_tree: list[dict[str, Any]] = Field(default_factory=list)
 '''
 
-AGENT_HANDLER_INIT_TEMPLATE = '''"""
-Description:
-Author:
-Date:
-"""
-
-from agents.biz.{agent_snake}.handlers.create import {agent_pascal}TaskCreateHandler
-from agents.biz.{agent_snake}.handlers.query import {agent_pascal}TaskQueryHandler
-from agents.biz.{agent_snake}.handlers.thinking import {agent_pascal}TaskThinkingResolver
-
-__all__ = [
-    "{agent_pascal}TaskCreateHandler",
-    "{agent_pascal}TaskQueryHandler",
-    "{agent_pascal}TaskThinkingResolver",
-]
-'''
-
-AGENT_CREATE_HANDLER_TEMPLATE = '''"""
-Description:
-Author:
-Date:
-"""
+AGENT_GRAPH_SIMPLE_AI_TEMPLATE = '''"""{agent_snake} 单步图（pydantic-graph + LLMClient）。"""
 
 from __future__ import annotations
 
-from typing import Any
+from dataclasses import dataclass
 
-from agents.biz.{agent_snake}.repository.task_repository import {agent_pascal}TaskRepository
-from agents.biz.{agent_snake}.schemas import {agent_pascal}CreateRequest
-from agents.biz.{agent_snake}.workflow.task_entry import run_{agent_snake}_task
-from core.task.factory import TaskManagerFactory
-from core.task.models.task_models import TaskStatus, generate_task_id
-from loguru import logger
+from pydantic_graph import Graph, GraphBuilder, StepContext
 
-{agent_upper}_TASK = "{agent_snake}"
-{agent_upper}_COLLECTION = "{agent_snake}_tasks"
+from agent.{agent_snake}.schemas import {agent_pascal}Result, {agent_pascal}TaskMetadata
+from infrastructure.ai.llm import LLMClient
+from infrastructure.ai.trace import StepTracer
 
 
-class {agent_pascal}TaskCreateHandler:
-    def __init__(self) -> None:
-        queue_backend, storage_backend = TaskManagerFactory.create_default_backends()
-        self.queue_backend = queue_backend
-        self.repository = {agent_pascal}TaskRepository(storage_backend)
+@dataclass
+class {agent_pascal}State:
+    """{agent_snake} 图运行状态。"""
 
-    async def create(self, payload: dict[str, Any], trace_id: str = "") -> str:
-        body = {{k: v for k, v in payload.items() if k != "task_type"}}
-        request = {agent_pascal}CreateRequest(**body)
-        task_id = generate_task_id(prefix={agent_upper}_TASK)
+    meta: {agent_pascal}TaskMetadata
 
-        metadata = request.model_dump()
-        metadata["collection_type"] = {agent_upper}_COLLECTION
-        if trace_id:
-            metadata["trace_id"] = trace_id
 
-        created = await self.repository.create_task(task_id, metadata)
-        if not created:
-            raise Exception("Failed to create {agent_snake} task")
+@dataclass
+class {agent_pascal}Deps:
+    """{agent_snake} 图运行时依赖。"""
 
-        task = await self.repository.get_task(task_id)
-        if task is None:
-            raise Exception(f"Task not found after create: {{task_id}}")
+    llm: LLMClient
+    tracer: StepTracer
+    use_llm: bool = True
 
-        try:
-            queue_task_id = await self.queue_backend.enqueue_task(
-                task, run_{agent_snake}_task,
-                text=request.text, options=request.options,
+
+def build_{agent_snake}_graph() -> Graph[
+    {agent_pascal}State, {agent_pascal}Deps, None, {agent_pascal}Result
+]:
+    """构建单步有向图：未配置模型密钥时自动回退本地确定性结果。"""
+    g = GraphBuilder(
+        state_type={agent_pascal}State,
+        deps_type={agent_pascal}Deps,
+        output_type={agent_pascal}Result,
+    )
+
+    @g.step
+    async def run_step(
+        ctx: StepContext[{agent_pascal}State, {agent_pascal}Deps, None],
+    ) -> {agent_pascal}Result:
+        if not ctx.deps.use_llm:
+            await ctx.deps.tracer.emit_narrative(
+                "local_fallback",
+                "本地确定性执行",
+                "未配置 LLM_API_KEY，返回占位结构化结果。",
+                progress=90,
             )
-        except Exception as exc:
-            logger.error("{agent_name} task enqueue failed, task orphaned: {{}} | {{}}", task_id, str(exc))
-            try:
-                await self.repository.update_status(
-                    task_id, TaskStatus.FAILED, error_message=f"Enqueue failed: {{str(exc)}}"
-                )
-            except Exception:
-                pass
-            raise
-
-        await self.repository.update_status(task_id, TaskStatus.PENDING, queue_task_id=queue_task_id)
-        logger.info("{agent_name} task created: {{}}", task_id)
-        return task_id
-'''
-
-AGENT_QUERY_HANDLER_TEMPLATE = '''"""
-Description:
-Author:
-Date:
-"""
-
-from __future__ import annotations
-
-from typing import Any
-
-from agents.biz.{agent_snake}.repository.task_repository import {agent_pascal}TaskRepository
-from agents.biz.{agent_snake}.schemas import {agent_pascal}QueryResponseData
-from agents.infra.query.result import (
-    normalize_task_status,
-    task_query_err,
-    task_query_ok,
-)
-from core.task.factory import TaskManagerFactory
-from core.task.models.task_models import TaskStatus
-
-TASK_NOT_FOUND = 10001
-
-
-class {agent_pascal}TaskQueryHandler:
-    def __init__(self) -> None:
-        storage_backend = TaskManagerFactory.create_mongo_storage()
-        self.repository = {agent_pascal}TaskRepository(storage_backend)
-
-    async def __call__(self, task_id: str) -> tuple[int, str, dict[str, Any]]:
-        task = await self.repository.get_task(task_id)
-        if not task:
-            return task_query_err(
-                code=TASK_NOT_FOUND, msg="task not found",
-                detail={agent_pascal}QueryResponseData(
-                    task_id=task_id,
-                    task_status=TaskStatus.FAILED.value,
-                    failed_reason="task not found",
-                ).model_dump(),
+            return {agent_pascal}Result(
+                summary=ctx.state.meta.text[:120],
+                details={{"length": len(ctx.state.meta.text), "used_llm": False}},
             )
 
-        metadata = task.metadata or {{}}
-        failed_reason = metadata.get("failed_reason", "") or task.error_message or ""
-        result = metadata.get("result", {{}})
-        if task.result_data:
-            result = task.result_data
+        async with ctx.deps.tracer.step("execute", "{agent_name}执行", progress=90):
+            return await ctx.deps.llm.run(
+                "default",
+                {{"text": ctx.state.meta.text, "options": ctx.state.meta.options}},
+                {agent_pascal}Result,
+                thinking=True,
+                display_name="{agent_name}",
+            )
 
-        data = {agent_pascal}QueryResponseData(
-            task_id=task.task_id,
-            task_status=normalize_task_status(task),
-            failed_reason=failed_reason,
-            result=result,
-        )
-        return task_query_ok(data.model_dump())
+    g.add(
+        g.edge_from(g.start_node).to(run_step),
+        g.edge_from(run_step).to(g.end_node),
+    )
+    return g.build()
 '''
 
-AGENT_THINKING_HANDLER_TEMPLATE = '''"""
-Description:
-Author:
-Date:
-"""
+AGENT_GRAPH_WORKFLOW_AI_TEMPLATE = '''"""{agent_snake} 多阶段 DAG 工作流图。"""
 
 from __future__ import annotations
 
-from agents.biz.{agent_snake}.repository.task_repository import {agent_pascal}TaskRepository
-from agents.infra.schemas.task_thinking import TaskThinkingSnapshot
-from core.task.base.storage_backend import StorageBackend
-from core.task.factory import TaskManagerFactory
+from dataclasses import dataclass
+
+from pydantic_graph import Graph, GraphBuilder, StepContext
+
+from agent.{agent_snake}.schemas import {agent_pascal}Result, {agent_pascal}TaskMetadata
+from infrastructure.ai.llm import LLMClient
+from infrastructure.ai.trace import StepTracer
 
 
-class {agent_pascal}TaskThinkingResolver:
-    def __init__(self, storage: StorageBackend | None = None) -> None:
-        resolved_storage = storage if storage is not None else TaskManagerFactory.create_mongo_storage()
-        self.repository = {agent_pascal}TaskRepository(resolved_storage)
+@dataclass
+class {agent_pascal}State:
+    """{agent_snake} 工作流图运行状态。"""
 
-    async def resolve(self, task_id: str) -> TaskThinkingSnapshot:
-        task = await self.repository.get_task(task_id)
-        if task is None:
-            return TaskThinkingSnapshot(task_id=task_id, exists=False)
-        metadata = task.metadata if isinstance(task.metadata, dict) else {{}}
-        task_status = getattr(task.status, "value", task.status)
-        failed_reason = metadata.get("failed_reason") or task.error_message or ""
-        return TaskThinkingSnapshot(
-            task_id=task_id,
-            exists=True,
-            status=str(task_status or ""),
-            failed_reason=str(failed_reason or ""),
-            thinking_stream_enabled=False,
-        )
+    meta: {agent_pascal}TaskMetadata
+    cleaned_text: str = ""
+    char_count: int = 0
+
+
+@dataclass
+class {agent_pascal}Deps:
+    """{agent_snake} 工作流图运行时依赖。"""
+
+    llm: LLMClient
+    tracer: StepTracer
+    use_llm: bool = True
+
+
+def build_{agent_snake}_graph() -> Graph[
+    {agent_pascal}State, {agent_pascal}Deps, None, {agent_pascal}Result
+]:
+    """构建两阶段有向图：确定性预处理 -> LLM 分析与汇总。"""
+    g = GraphBuilder(
+        state_type={agent_pascal}State,
+        deps_type={agent_pascal}Deps,
+        output_type={agent_pascal}Result,
+    )
+
+    @g.step
+    async def prepare(
+        ctx: StepContext[{agent_pascal}State, {agent_pascal}Deps, None],
+    ) -> None:
+        async with ctx.deps.tracer.step("prepare", "输入预处理", progress=30):
+            cleaned = " ".join(ctx.state.meta.text.split())
+            ctx.state.cleaned_text = cleaned
+            ctx.state.char_count = len(cleaned)
+
+    @g.step
+    async def analyze(
+        ctx: StepContext[{agent_pascal}State, {agent_pascal}Deps, None],
+    ) -> {agent_pascal}Result:
+        if not ctx.deps.use_llm:
+            await ctx.deps.tracer.emit_narrative(
+                "local_fallback",
+                "本地确定性分析",
+                "未配置 LLM_API_KEY，已使用本地确定性逻辑完成汇总。",
+                progress=90,
+            )
+            return {agent_pascal}Result(
+                summary=ctx.state.cleaned_text[:120],
+                details={{"char_count": ctx.state.char_count, "used_llm": False}},
+            )
+
+        async with ctx.deps.tracer.step("analyze", "{agent_name}分析", progress=90):
+            return await ctx.deps.llm.run(
+                "default",
+                {{"text": ctx.state.cleaned_text, "options": ctx.state.meta.options}},
+                {agent_pascal}Result,
+                thinking=True,
+                display_name="{agent_name}分析",
+            )
+
+    g.add(
+        g.edge_from(g.start_node).to(prepare),
+        g.edge_from(prepare).to(analyze),
+        g.edge_from(analyze).to(g.end_node),
+    )
+    return g.build()
 '''
 
-AGENT_REPO_TEMPLATE = '''"""任务持久化。"""
+AGENT_GRAPH_MINIMAL_TEMPLATE = '''"""{agent_snake} 纯确定性执行模块（适用于 Minimal 模板）。"""
 
 from __future__ import annotations
 
+from agent.{agent_snake}.schemas import {agent_pascal}Result, {agent_pascal}TaskMetadata
+
+
+def run_{agent_snake}(meta: {agent_pascal}TaskMetadata) -> {agent_pascal}Result:
+    """执行 {agent_snake} 确定性业务逻辑。"""
+    cleaned = " ".join(meta.text.split())
+    return {agent_pascal}Result(
+        summary=cleaned[:120],
+        details={{"char_count": len(cleaned), "options": meta.options}},
+    )
+'''
+
+AGENT_INIT_AI_TEMPLATE = '''"""{agent_snake} 业务域入口：边界校验、图执行与注册表挂载。"""
+
+from __future__ import annotations
+
+from pathlib import Path
 from typing import Any
 
-from core.task.base.storage_backend import StorageBackend
-from core.task.models.task_models import BaseTask, TaskStatus
+from pydantic import ValidationError
 
-
-class {agent_pascal}TaskRepository:
-    def __init__(self, storage: StorageBackend):
-        self.storage = storage
-
-    async def create_task(self, task_id: str, metadata: dict[str, Any]) -> bool:
-        task = BaseTask(task_id=task_id, metadata=metadata)
-        return await self.storage.create_task(task)
-
-    async def get_task(self, task_id: str) -> BaseTask | None:
-        return await self.storage.get_task(task_id)
-
-    async def update_status(
-        self, task_id: str, status: TaskStatus, **kwargs
-    ) -> bool:
-        return await self.storage.update_task_status(task_id, status, **kwargs)
-'''
-
-AGENT_TASK_ENTRY_TEMPLATE = '''"""{agent_name} Worker 任务入口 — 注册到全局 task_registry。"""
-
-from __future__ import annotations
-
-from typing import Any
-
-from loguru import logger
-
-from agents.biz.{agent_snake}.workflow.flow import {agent_pascal}Workflow
-from core.task.factory import TaskManagerFactory
-from core.task.models.task_models import TaskStatus
-from core.task.registry import collection_registry, task_registry
-
-{agent_upper}_COLLECTION = "{agent_snake}_tasks"
-{agent_upper}_TASK_PREFIX = "{agent_snake}"
-
-collection_registry.register(
-    {agent_upper}_COLLECTION, {agent_upper}_COLLECTION,
-    task_id_prefix={agent_upper}_TASK_PREFIX,
+from agent.{agent_snake}.graph import (
+    {agent_pascal}Deps,
+    {agent_pascal}State,
+    build_{agent_snake}_graph,
 )
+from agent.{agent_snake}.schemas import (
+    {agent_pascal}QueryDetail,
+    {agent_pascal}TaskMetadata,
+)
+from application.registry import AgentRegistry, AgentSpec
+from application.task_runner import TaskExecutionContext
+from domain.errors import invalid_param_error
+from domain.models import TaskRecord
+from infrastructure.ai.llm import LLMClient
+from infrastructure.ai.trace import StepTracer
+
+_PROMPT_DIR = Path(__file__).resolve().parents[2] / "prompts" / "{agent_snake}"
+{agent_upper}_TASK_TYPE = "{agent_snake}"
 
 
-async def run_{agent_snake}_task(
-    text: str, options: dict[str, Any], task_id: str,
-    task_retry_context: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    storage = TaskManagerFactory.create_mongo_storage()
-    await storage.update_task_status(task_id, TaskStatus.PROCESSING)
-    logger.info("start {agent_snake} task: {{}}", task_id)
-
+def validate_{agent_snake}_input(metadata: dict[str, Any]) -> dict[str, Any]:
+    """在创建边界强类型解析 {agent_snake} 输入参数。"""
     try:
-        workflow = {agent_pascal}Workflow()
-        result = await workflow.run(text=text, options=options)
-        await storage.update_task_status(task_id, TaskStatus.COMPLETED, result_data=result)
-        return {{"result": result}}
-    except Exception as exc:
-        logger.error("{agent_name} task failed: {{}} | {{}}", task_id, str(exc))
-        await storage.update_task_status(task_id, TaskStatus.FAILED, error_message=str(exc))
-        raise
+        parsed = {agent_pascal}TaskMetadata.model_validate(metadata)
+    except ValidationError as exc:
+        msg = exc.errors()[0]["msg"]
+        raise invalid_param_error(f"{agent_snake} 参数校验失败: {{msg}}") from exc
+    if not parsed.text.strip():
+        raise invalid_param_error("text 不能为空白字符")
+    return parsed.model_dump()
 
 
-task_registry.register("run_{agent_snake}_task", run_{agent_snake}_task)
+def build_{agent_snake}_detail(
+    task: TaskRecord,
+    workflow_nodes: list[dict[str, Any]],
+    workflow_tree: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """组装统一查询接口返回的业务详情结构。"""
+    raw_result = task.metadata.get("result")
+    result = dict(raw_result) if isinstance(raw_result, dict) else {{}}
+    detail = {agent_pascal}QueryDetail(
+        task_id=task.task_id,
+        task_status=task.status.value,
+        progress=task.progress,
+        failed_reason=task.failed_reason or task.error_message,
+        result=result,
+        workflow_nodes=workflow_nodes,
+        workflow_tree=workflow_tree,
+    )
+    return detail.model_dump()
+
+
+async def execute_{agent_snake}(ctx: TaskExecutionContext) -> dict[str, Any]:
+    """执行 {agent_snake} 工作流并返回需合并到任务 metadata 的结果字段。"""
+    meta = {agent_pascal}TaskMetadata.model_validate(ctx.task.metadata)
+    tracer = StepTracer(
+        ctx,
+        agent_name={agent_upper}_TASK_TYPE,
+        workflow_name="{agent_snake}_graph",
+    )
+    llm = LLMClient(
+        ctx.settings,
+        _PROMPT_DIR,
+        biz_name={agent_upper}_TASK_TYPE,
+        ctx=ctx,
+        tracer=tracer,
+    )
+    graph = build_{agent_snake}_graph()
+    state = {agent_pascal}State(meta=meta)
+    deps = {agent_pascal}Deps(
+        llm=llm,
+        tracer=tracer,
+        use_llm=bool(ctx.settings.llm_api_key.strip()),
+    )
+    output = await graph.run(inputs=None, state=state, deps=deps)
+    return {{"result": output.model_dump()}}
+
+
+def register_{agent_snake}_agent(registry: AgentRegistry) -> None:
+    """将 {agent_snake} 业务规格注册到全局 AgentRegistry。"""
+    registry.register(
+        AgentSpec(
+            task_type={agent_upper}_TASK_TYPE,
+            queue_name="{queue_name}",
+            id_prefix={agent_upper}_TASK_TYPE,
+            supports_file_upload=False,
+            validate_input=validate_{agent_snake}_input,
+            build_query_detail=build_{agent_snake}_detail,
+            execute=execute_{agent_snake},
+        )
+    )
 '''
 
-AGENT_FLOW_TEMPLATE = '''"""
-Description:
-Author:
-Date:
-"""
+AGENT_INIT_MINIMAL_TEMPLATE = '''"""{agent_snake} 业务域入口：边界校验、确定性执行与注册表挂载。"""
 
 from __future__ import annotations
 
 from typing import Any
 
-from pocketflow import AsyncFlow
+from pydantic import ValidationError
+
+from agent.{agent_snake}.graph import run_{agent_snake}
+from agent.{agent_snake}.schemas import (
+    {agent_pascal}QueryDetail,
+    {agent_pascal}TaskMetadata,
+)
+from application.registry import AgentRegistry, AgentSpec
+from application.task_runner import TaskExecutionContext
+from domain.errors import invalid_param_error
+from domain.models import TaskRecord
+
+{agent_upper}_TASK_TYPE = "{agent_snake}"
 
 
-class {agent_pascal}Workflow:
-    """{agent_name}工作流."""
+def validate_{agent_snake}_input(metadata: dict[str, Any]) -> dict[str, Any]:
+    """在创建边界强类型解析 {agent_snake} 输入参数。"""
+    try:
+        parsed = {agent_pascal}TaskMetadata.model_validate(metadata)
+    except ValidationError as exc:
+        msg = exc.errors()[0]["msg"]
+        raise invalid_param_error(f"{agent_snake} 参数校验失败: {{msg}}") from exc
+    if not parsed.text.strip():
+        raise invalid_param_error("text 不能为空白字符")
+    return parsed.model_dump()
 
-    def __init__(self):
-        pass
 
-    async def run(self, text: str, options: dict[str, Any]) -> dict[str, Any]:
-        """执行工作流."""
-        # TODO: 实现工作流节点编排
-        return {{
-            "text_length": len(text),
-            "processed": True,
-            "options": options,
-        }}
+def build_{agent_snake}_detail(
+    task: TaskRecord,
+    workflow_nodes: list[dict[str, Any]],
+    workflow_tree: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """组装统一查询接口返回的业务详情结构。"""
+    raw_result = task.metadata.get("result")
+    result = dict(raw_result) if isinstance(raw_result, dict) else {{}}
+    detail = {agent_pascal}QueryDetail(
+        task_id=task.task_id,
+        task_status=task.status.value,
+        progress=task.progress,
+        failed_reason=task.failed_reason or task.error_message,
+        result=result,
+        workflow_nodes=workflow_nodes,
+        workflow_tree=workflow_tree,
+    )
+    return detail.model_dump()
+
+
+async def execute_{agent_snake}(ctx: TaskExecutionContext) -> dict[str, Any]:
+    """执行 {agent_snake} 任务并返回需合并到任务 metadata 的结果字段。"""
+    meta = {agent_pascal}TaskMetadata.model_validate(ctx.task.metadata)
+    await ctx.update_progress(30)
+    output = run_{agent_snake}(meta)
+    await ctx.update_progress(90)
+    return {{"result": output.model_dump()}}
+
+
+def register_{agent_snake}_agent(registry: AgentRegistry) -> None:
+    """将 {agent_snake} 业务规格注册到全局 AgentRegistry。"""
+    registry.register(
+        AgentSpec(
+            task_type={agent_upper}_TASK_TYPE,
+            queue_name="{queue_name}",
+            id_prefix={agent_upper}_TASK_TYPE,
+            supports_file_upload=False,
+            validate_input=validate_{agent_snake}_input,
+            build_query_detail=build_{agent_snake}_detail,
+            execute=execute_{agent_snake},
+        )
+    )
 '''
 
 AGENT_PROMPT_TEMPLATE = """# system
-You are a helpful AI assistant. Process the following text according to the given options.
+You are a domain specialist assistant for {agent_name}.
+Process the input carefully and return a concise structured result.
 
 # user
-Text: {{text}}
-Options: {{options}}
+Input:
+{{{{text}}}}
 
-Please process the text and return the result.
+Options:
+{{{{options}}}}
 """
 
+AGENT_UNIT_TEST_TEMPLATE = '''"""{agent_snake} 业务域离线单元测试。"""
 
-def generate_agent(name: str, *, agent_type: str = "simple") -> None:
-    """在已有项目中生成 Agent 骨架（biz/<name>/handlers/ 结构）。"""
+from __future__ import annotations
+
+import pytest
+
+from agent.{agent_snake} import (
+    {agent_upper}_TASK_TYPE,
+    build_{agent_snake}_detail,
+    register_{agent_snake}_agent,
+    validate_{agent_snake}_input,
+)
+from application.registry import AgentRegistry
+from domain.errors import BusinessError
+from domain.models import TaskRecord, TaskStatus
+
+
+def test_validate_{agent_snake}_input_ok() -> None:
+    normalized = validate_{agent_snake}_input({{"text": "sample payload"}})
+    assert normalized["text"] == "sample payload"
+
+
+def test_validate_{agent_snake}_input_rejects_blank() -> None:
+    with pytest.raises(BusinessError):
+        validate_{agent_snake}_input({{"text": "   "}})
+
+
+def test_register_{agent_snake}_and_detail() -> None:
+    registry = AgentRegistry()
+    register_{agent_snake}_agent(registry)
+    spec = registry.get({agent_upper}_TASK_TYPE)
+    assert spec is not None
+    assert spec.queue_name == "{queue_name}"
+
+    task = TaskRecord(
+        task_id="{agent_snake}_20260101_000000_abcd1234",
+        task_type={agent_upper}_TASK_TYPE,
+        status=TaskStatus.COMPLETED,
+        progress=100,
+        metadata={{"result": {{"summary": "ok"}}}},
+    )
+    detail = build_{agent_snake}_detail(task, [], [])
+    assert detail["task_status"] == "completed"
+    assert detail["result"] == {{"summary": "ok"}}
+'''
+
+
+def _to_agent_snake(name: str) -> str:
+    cleaned = _NON_ALNUM_RE.sub("_", name.strip()).strip("_").lower()
+    if not cleaned:
+        console.print("[red]无效的 Agent 名称[/red]")
+        raise SystemExit(1)
+    return cleaned
+
+
+def generate_agent(
+    name: str,
+    *,
+    agent_type: str = "workflow",
+    queue_name: str = "interactive",
+) -> None:
+    """在已有 V2 项目中生成 `agent/<name>/` 固定域拓扑骨架。"""
+    resolved_type = agent_type.strip().lower()
+    if resolved_type not in VALID_AGENT_TYPES:
+        console.print(f"[red]无效的 Agent 类型: {agent_type}（仅支持 simple / workflow）[/red]")
+        raise SystemExit(1)
+
     cwd = Path.cwd()
-    agent_snake = name.replace("-", "_")
-    agent_dir = cwd / "agents" / "biz" / agent_snake
+    agent_snake = _to_agent_snake(name)
+    agent_dir = cwd / "agent" / agent_snake
 
     if agent_dir.exists():
         console.print(f"[red]Agent 目录已存在: {agent_dir}[/red]")
         raise SystemExit(1)
 
+    # 检测当前工程是否包含 AI 基础设施（Standard / Full 模板）
+    has_ai_infra = (cwd / "infrastructure" / "ai" / "llm.py").is_file()
+
     agent_pascal = "".join(word.capitalize() for word in agent_snake.split("_"))
     agent_upper = agent_snake.upper()
-    agent_name = name.replace("_", " ").title()
+    agent_name = agent_snake.replace("_", " ").title()
 
     namespace = {
         "agent_snake": agent_snake,
         "agent_pascal": agent_pascal,
         "agent_upper": agent_upper,
         "agent_name": agent_name,
+        "queue_name": queue_name.strip() or "interactive",
     }
 
-    # 目录结构
-    dirs = [
-        agent_dir,
-        agent_dir / "handlers",
-        agent_dir / "repository",
-        agent_dir / "workflow",
-        agent_dir / "workflow" / "nodes",
-        agent_dir / "prompts" / agent_snake,
-    ]
-    for d in dirs:
-        d.mkdir(parents=True, exist_ok=True)
+    agent_dir.mkdir(parents=True, exist_ok=True)
+    if has_ai_infra:
+        graph_template = (
+            AGENT_GRAPH_WORKFLOW_AI_TEMPLATE
+            if resolved_type == "workflow"
+            else AGENT_GRAPH_SIMPLE_AI_TEMPLATE
+        )
+        init_template = AGENT_INIT_AI_TEMPLATE
+    else:
+        graph_template = AGENT_GRAPH_MINIMAL_TEMPLATE
+        init_template = AGENT_INIT_MINIMAL_TEMPLATE
 
-    # 核心文件
-    files = {
-        agent_dir / "__init__.py": AGENT_DOMAIN_INIT_TEMPLATE.format(**namespace),
+    files: dict[Path, str] = {
+        agent_dir / "__init__.py": init_template.format(**namespace),
         agent_dir / "schemas.py": AGENT_SCHEMAS_TEMPLATE.format(**namespace),
-        agent_dir / "handlers" / "__init__.py": AGENT_HANDLER_INIT_TEMPLATE.format(**namespace),
-        agent_dir / "handlers" / "create.py": AGENT_CREATE_HANDLER_TEMPLATE.format(**namespace),
-        agent_dir / "handlers" / "query.py": AGENT_QUERY_HANDLER_TEMPLATE.format(**namespace),
-        agent_dir / "handlers" / "thinking.py": AGENT_THINKING_HANDLER_TEMPLATE.format(**namespace),
-        agent_dir / "repository" / "__init__.py": "",
-        agent_dir / "repository" / "task_repository.py": AGENT_REPO_TEMPLATE.format(**namespace),
+        agent_dir / "graph.py": graph_template.format(**namespace),
     }
 
-    if agent_type == "workflow":
-        workflow_files = {
-            agent_dir / "workflow" / "__init__.py": "",
-            agent_dir / "workflow" / "flow.py": AGENT_FLOW_TEMPLATE.format(**namespace),
-            agent_dir / "workflow" / "task_entry.py": AGENT_TASK_ENTRY_TEMPLATE.format(**namespace),
-            agent_dir / "workflow" / "nodes" / "__init__.py": "",
-            agent_dir / "prompts" / agent_snake / "default.md": AGENT_PROMPT_TEMPLATE.format(**namespace),
-        }
-        files.update(workflow_files)
+    if has_ai_infra:
+        prompt_path = cwd / "prompts" / agent_snake / "default.md"
+        prompt_path.parent.mkdir(parents=True, exist_ok=True)
+        files[prompt_path] = AGENT_PROMPT_TEMPLATE.format(**namespace)
+
+    if (cwd / "tests").is_dir():
+        test_path = cwd / "tests" / "unit" / f"test_{agent_snake}.py"
+        test_path.parent.mkdir(parents=True, exist_ok=True)
+        files[test_path] = AGENT_UNIT_TEST_TEMPLATE.format(**namespace)
 
     for filepath, content in files.items():
         filepath.write_text(content, encoding="utf-8")
         console.print(f"  [green]✓[/green] {filepath.relative_to(cwd)}")
 
     console.print(f"\n[green]✔ Agent {agent_pascal} 已创建在 {agent_dir.relative_to(cwd)}[/green]")
-    console.print("[dim]请在 app/register_handlers.py 中添加一行注册:[/dim]")
-    console.print(f"  from agents.biz.{agent_snake} import register as _register_{agent_snake}")
-    console.print(f"  _register_{agent_snake}(app_registries, storage=_shared_storage)")
+    console.print("[dim]请在 agent/__init__.py 的 register_all_agents 中添加两行注册:[/dim]")
+    console.print(f"  from agent.{agent_snake} import register_{agent_snake}_agent")
+    console.print(f"  register_{agent_snake}_agent(registry)")

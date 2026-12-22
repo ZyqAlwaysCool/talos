@@ -1,0 +1,163 @@
+"""FastAPI 应用工厂与最小依赖装配容器。"""
+
+from __future__ import annotations
+
+from collections.abc import AsyncGenerator, Callable
+from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import dataclass
+
+from fastapi import FastAPI, HTTPException
+from loguru import logger
+
+from api.middleware import (
+    RequestTraceMiddleware,
+    global_exception_handler,
+)
+from api.routers.admin import admin_router
+{%- if include_auth %}
+from api.routers.auth import auth_router
+{%- endif %}
+from api.routers.health import health_router
+from api.routers.tasks import task_router
+from api.routers.thinking import thinking_router
+{%- if include_auth %}
+from application.auth_service import AuthService
+{%- endif %}
+from application.registry import AgentRegistry
+from application.task_service import TaskService
+from application.thinking_service import ThinkingStreamService
+from domain.errors import BusinessError
+from infrastructure.config import AppSettings, get_settings
+{%- if include_auth %}
+from infrastructure.database.auth_repo import PgAuthUserRepository
+{%- endif %}
+from infrastructure.database.pool import DatabasePool
+from infrastructure.database.task_repo import PgTaskRepository
+from infrastructure.queue.procrastinate_app import ProcrastinateQueueRuntime
+from infrastructure.runtime import SharedInfra, open_shared_infra
+from infrastructure.streaming.pg_event_listener import PgThinkingEventListener
+
+
+@dataclass
+class AppContainer:
+    settings: AppSettings
+    db_pool: DatabasePool
+    queue_runtime: ProcrastinateQueueRuntime
+    task_service: TaskService
+    thinking_service: ThinkingStreamService
+{%- if include_auth %}
+    auth_service: AuthService
+{%- endif %}
+
+
+def _default_register_domains(registry: AgentRegistry) -> None:
+    """默认注册全部内置与业务智能体。"""
+    from agent import register_all_agents
+
+    register_all_agents(registry)
+
+
+def _build_container(
+    settings: AppSettings,
+    registry: AgentRegistry,
+    infra: SharedInfra,
+    listener: PgThinkingEventListener,
+) -> AppContainer:
+    task_repo = PgTaskRepository(infra.db_pool)
+{%- if include_auth %}
+    auth_repo = PgAuthUserRepository(infra.db_pool)
+{%- endif %}
+    task_service = TaskService(
+        registry=registry,
+        pool=infra.db_pool,
+        task_repo=task_repo,
+        queue_runtime=infra.queue_runtime,
+        file_storage=infra.file_storage,
+        thinking_store=infra.thinking_store,
+    )
+    thinking_service = ThinkingStreamService(
+        settings=settings,
+        task_repo=task_repo,
+        thinking_store=infra.thinking_store,
+        thinking_listener=listener,
+        registry=registry,
+    )
+{%- if include_auth %}
+    auth_service = AuthService(
+        auth_repo,
+        secret_key=settings.auth_secret_key,
+        token_expire_hours=settings.auth_token_expire_hours,
+    )
+{%- endif %}
+    return AppContainer(
+        settings=settings,
+        db_pool=infra.db_pool,
+        queue_runtime=infra.queue_runtime,
+        task_service=task_service,
+        thinking_service=thinking_service,
+{%- if include_auth %}
+        auth_service=auth_service,
+{%- endif %}
+    )
+
+
+def create_app(
+    settings: AppSettings | None = None,
+    *,
+    register_domains: Callable[[AgentRegistry], None] | None = None,
+) -> FastAPI:
+    resolved_settings = settings or get_settings()
+
+    registry = AgentRegistry()
+    registrar = register_domains or _default_register_domains
+    registrar(registry)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
+        resolved_settings.validate_runtime_configs()
+        async with AsyncExitStack() as stack:
+            infra = await stack.enter_async_context(
+                open_shared_infra(resolved_settings)
+            )
+            listener = PgThinkingEventListener(resolved_settings.resolved_database_url)
+            stack.push_async_callback(listener.stop)
+            await listener.start()
+
+            container = _build_container(resolved_settings, registry, infra, listener)
+            app.state.container = container
+{%- if include_auth %}
+            app.state.auth_service = container.auth_service
+{%- endif %}
+            logger.info(
+                "Application startup complete database={} auth_enabled={} thinking_enabled={}",
+                resolved_settings.pg_db,
+                resolved_settings.auth_enabled,
+                resolved_settings.thinking_stream_enabled,
+            )
+            try:
+                yield
+            finally:
+                logger.info("Application shutdown begin")
+        logger.info("Application shutdown complete")
+
+    app = FastAPI(
+        title="{{ project_name }}",
+        version="0.1.0",
+        lifespan=lifespan,
+    )
+    app.add_middleware(RequestTraceMiddleware)
+    app.add_exception_handler(BusinessError, global_exception_handler)  # type: ignore[arg-type]
+    app.add_exception_handler(ValueError, global_exception_handler)  # type: ignore[arg-type]
+    app.add_exception_handler(HTTPException, global_exception_handler)  # type: ignore[arg-type]
+    app.add_exception_handler(Exception, global_exception_handler)  # type: ignore[arg-type]
+
+    app.include_router(health_router)
+    app.include_router(task_router)
+    app.include_router(thinking_router)
+    app.include_router(admin_router)
+{%- if include_auth %}
+    if resolved_settings.auth_enabled:
+        app.include_router(auth_router)
+{%- endif %}
+    app.state.settings = resolved_settings
+    return app

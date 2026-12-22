@@ -1,0 +1,113 @@
+"""text_processor 示例智能体入口：边界校验、任务执行与注册表挂载。"""
+
+from __future__ import annotations
+
+{% if include_ai -%}
+from pathlib import Path
+{% endif -%}
+from typing import Any
+
+from pydantic import ValidationError
+
+{% if include_ai -%}
+from agent.text_processor.graph import (
+    TextProcessorDeps,
+    TextProcessorState,
+    build_text_processor_graph,
+)
+{% else -%}
+from agent.text_processor.graph import run_deterministic_text_processor
+{% endif -%}
+from agent.text_processor.schemas import (
+    TextProcessorQueryDetail,
+    TextProcessorTaskMetadata,
+)
+from application.registry import AgentRegistry, AgentSpec
+from application.task_runner import TaskExecutionContext
+from domain.errors import invalid_param_error
+from domain.models import TaskRecord
+{% if include_ai -%}
+from infrastructure.ai.llm import LLMClient
+from infrastructure.ai.trace import StepTracer
+
+_PROMPT_DIR = Path(__file__).resolve().parents[2] / "prompts" / "text_processor"
+{% endif %}
+TEXT_PROCESSOR_TASK_TYPE = "text_processor"
+
+
+def validate_text_processor_input(metadata: dict[str, Any]) -> dict[str, Any]:
+    """在创建边界强类型解析 text_processor 输入参数。"""
+    try:
+        parsed = TextProcessorTaskMetadata.model_validate(metadata)
+    except ValidationError as exc:
+        raise invalid_param_error(f"text_processor 参数校验失败: {exc.errors()[0]['msg']}") from exc
+    if not parsed.text.strip():
+        raise invalid_param_error("text 不能为空白字符")
+    return parsed.model_dump()
+
+
+def build_text_processor_detail(
+    task: TaskRecord,
+    workflow_nodes: list[dict[str, Any]],
+    workflow_tree: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """组装统一查询接口返回的业务详情结构。"""
+    raw_result = task.metadata.get("result")
+    result = dict(raw_result) if isinstance(raw_result, dict) else {}
+    detail = TextProcessorQueryDetail(
+        task_id=task.task_id,
+        task_status=task.status.value,
+        progress=task.progress,
+        failed_reason=task.failed_reason or task.error_message,
+        result=result,
+        workflow_nodes=workflow_nodes,
+        workflow_tree=workflow_tree,
+    )
+    return detail.model_dump()
+
+
+async def execute_text_processor(ctx: TaskExecutionContext) -> dict[str, Any]:
+    """执行 text_processor 任务并返回需合并到任务 metadata 的结果字段。"""
+    meta = TextProcessorTaskMetadata.model_validate(ctx.task.metadata)
+{%- if include_ai %}
+    tracer = StepTracer(
+        ctx,
+        agent_name=TEXT_PROCESSOR_TASK_TYPE,
+        workflow_name="text_processor_graph",
+    )
+    llm = LLMClient(
+        ctx.settings,
+        _PROMPT_DIR,
+        biz_name=TEXT_PROCESSOR_TASK_TYPE,
+        ctx=ctx,
+        tracer=tracer,
+    )
+    graph = build_text_processor_graph()
+    state = TextProcessorState(meta=meta)
+    deps = TextProcessorDeps(
+        llm=llm,
+        tracer=tracer,
+        use_llm=bool(ctx.settings.llm_api_key.strip()),
+    )
+    output = await graph.run(inputs=None, state=state, deps=deps)
+{%- else %}
+    await ctx.update_progress(30)
+    output = run_deterministic_text_processor(meta)
+    await ctx.update_progress(90)
+{%- endif %}
+    return {"result": output.model_dump()}
+
+
+def register_text_processor_agent(registry: AgentRegistry) -> None:
+    """将 text_processor 业务规格注册到全局 AgentRegistry。"""
+    registry.register(
+        AgentSpec(
+            task_type=TEXT_PROCESSOR_TASK_TYPE,
+            queue_name="interactive",
+            id_prefix=TEXT_PROCESSOR_TASK_TYPE,
+            supports_file_upload=False,
+            validate_input=validate_text_processor_input,
+            build_query_detail=build_text_processor_detail,
+            execute=execute_text_processor,
+        )
+    )

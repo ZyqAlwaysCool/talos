@@ -1,0 +1,383 @@
+"""架构红线门禁：双平台对称性、全层依赖方向矩阵、并发原语约束与复杂度上限。"""
+
+from __future__ import annotations
+
+import ast
+import re
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+EXPECTED_SERVICES = {
+    "postgres",
+    "migrate",
+    "{{ project_kebab }}-api",
+    "{{ project_kebab }}-worker",
+}
+BANNED_ASYNC_NAMES = {
+    "asyncio.create_task": "asyncio.create_task",
+    "asyncio.Semaphore": "asyncio.Semaphore",
+    "asyncio.Lock": "asyncio.Lock",
+    "threading.Thread": "threading.Thread",
+    "ProcessPoolExecutor": "ProcessPoolExecutor",
+    "concurrent.futures.ProcessPoolExecutor": "ProcessPoolExecutor",
+}
+FORBIDDEN_PACKAGES = {
+    "prometheus",
+    "prometheus-client",
+    "motor",
+    "pymongo",
+    "redis",
+    "arq",
+    "spire-doc",
+    "pocketflow",
+}
+
+
+def _parse_services(text: str) -> dict[str, list[str]]:
+    services: dict[str, list[str]] = {}
+    in_services = False
+    current: str | None = None
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        if indent == 0:
+            in_services = stripped == "services:"
+            current = None
+            continue
+        if not in_services:
+            continue
+        if indent == 2 and stripped.endswith(":"):
+            current = stripped[:-1].strip()
+            services[current] = []
+            continue
+        if current is not None:
+            services[current].append(raw_line)
+    return services
+
+
+def _normalize_platform_lines(lines: list[str]) -> list[str]:
+    normalized: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith(("image:", "platform:")):
+            key = stripped.split(":", 1)[0]
+            normalized.append(f"{key}: <platform-specific>")
+        elif stripped.startswith("dockerfile:"):
+            normalized.append("dockerfile: <platform-specific>")
+        else:
+            normalized.append(line)
+    return normalized
+
+
+def test_compose_files_are_symmetric_and_pure() -> None:
+    amd_text = (PROJECT_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    arm_text = (PROJECT_ROOT / "docker-compose.arm64.yml").read_text(encoding="utf-8")
+
+    amd_services = _parse_services(amd_text)
+    arm_services = _parse_services(arm_text)
+    assert set(amd_services) == EXPECTED_SERVICES
+    assert set(arm_services) == EXPECTED_SERVICES
+
+    for name in EXPECTED_SERVICES:
+        assert _normalize_platform_lines(amd_services[name]) == _normalize_platform_lines(
+            arm_services[name]
+        ), f"service {name} differs between amd64 and arm64 compose files"
+
+    for text in (amd_text, arm_text):
+        lowered = text.lower()
+        for forbidden in ("prometheus", "grafana", "mongo", "redis"):
+            assert forbidden not in lowered
+
+    assert "dockerfile: Dockerfile\n" in amd_text
+    assert "dockerfile: Dockerfile.arm64\n" not in amd_text
+    assert "dockerfile: Dockerfile.arm64\n" in arm_text
+    assert "platform: linux/amd64" in amd_text and "platform: linux/arm64" in arm_text
+
+    for text in (amd_text, arm_text):
+        assert 'command: ["alembic", "upgrade", "head"]' in text
+        assert 'command: ["python", "main.py"]' in text
+        assert 'command: ["python", "worker_main.py"]' in text
+        assert "condition: service_healthy" in text
+        assert "condition: service_completed_successfully" in text
+        assert "./deploy_docker/logs:/app/logs" in text
+        assert "./deploy_docker/data:/app/data" in text
+        assert "./deploy_docker/pg_data:/var/lib/postgresql/data" in text
+        assert "urllib.request.urlopen('http://127.0.0.1:{{ server_port }}/health'" in text
+        assert "WORKER_QUEUES: ${WORKER_QUEUES:-{{ worker_queues }}}" in text
+
+
+def test_dockerfiles_are_symmetric() -> None:
+    amd_lines = (PROJECT_ROOT / "Dockerfile").read_text(encoding="utf-8").splitlines()
+    arm_lines = (PROJECT_ROOT / "Dockerfile.arm64").read_text(encoding="utf-8").splitlines()
+    assert amd_lines[0] == "FROM python:3.10-slim"
+    assert arm_lines[0] == "FROM arm64v8/python:3.10-slim"
+    assert amd_lines[1:] == arm_lines[1:]
+    joined = "\n".join(amd_lines)
+    for required in (
+        "UV_PYTHON_DOWNLOADS=never",
+        "pip install --no-cache-dir uv",
+        "uv venv /opt/venv --python=/usr/local/bin/python",
+        "VIRTUAL_ENV=/opt/venv",
+        "uv sync --frozen --no-dev --no-install-project --active",
+        "PYTHONPATH=/app",
+        'PYDANTIC_DISABLE_PLUGINS="__all__"',
+        "TZ=Asia/Shanghai",
+        "EXPOSE {{ server_port }}",
+        'CMD ["python", "main.py"]',
+    ):
+        assert required in joined
+    # 免系统包与编译工具链，保持双平台纯预编译 wheel 快速构建
+    assert "apt-get" not in joined
+    assert "gcc" not in joined
+
+
+def _banned_calls_in_source(path: Path) -> list[str]:
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    aliases: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                bound = alias.asname or alias.name.split(".")[0]
+                aliases[bound] = alias.name if alias.asname else alias.name.split(".")[0]
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            for alias in node.names:
+                bound = alias.asname or alias.name
+                aliases[bound] = f"{node.module}.{alias.name}"
+
+    def dotted(node: ast.AST) -> str | None:
+        if isinstance(node, ast.Name):
+            return aliases.get(node.id, node.id)
+        if isinstance(node, ast.Attribute):
+            base = dotted(node.value)
+            return f"{base}.{node.attr}" if base else None
+        return None
+
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        name = dotted(node.func)
+        if name is None:
+            continue
+        canonical = BANNED_ASYNC_NAMES.get(name)
+        if canonical is None and name in {"create_task", "Semaphore", "Lock", "Thread"}:
+            canonical = name
+        if canonical is not None:
+            violations.append(f"{path}:{node.lineno}: {canonical}")
+    return violations
+
+
+def test_no_banned_concurrency_primitives_in_layers() -> None:
+    violations: list[str] = []
+    for layer in ("api", "application", "domain", "agent"):
+        for path in sorted((PROJECT_ROOT / layer).rglob("*.py")):
+            violations.extend(_banned_calls_in_source(path))
+    assert violations == [], f"banned concurrency primitives found: {violations}"
+
+
+def _iter_imported_modules(path: Path) -> list[tuple[int, str]]:
+    """提取源码文件中全部静态 import / from ... import 的目标模块名。"""
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    imports: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imports.append((node.lineno, alias.name))
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imports.append((node.lineno, node.module))
+    return imports
+
+
+def test_domain_layer_has_zero_external_imports() -> None:
+    """确认 domain 层保持零外层依赖（不导入 api/application/infrastructure/agent）。"""
+    forbidden_roots = {"api", "application", "infrastructure", "agent"}
+    violations: list[str] = []
+    for path in sorted((PROJECT_ROOT / "domain").rglob("*.py")):
+        for lineno, module in _iter_imported_modules(path):
+            if module.split(".")[0] in forbidden_roots:
+                violations.append(f"{path.relative_to(PROJECT_ROOT)}:{lineno}: {module}")
+    assert violations == [], f"domain layer imports external layers: {violations}"
+
+
+# 显式允许的跨业务域复用白名单（默认空，需按架构评审显式登记）
+ALLOWED_CROSS_AGENT_IMPORTS: set[tuple[str, str]] = set()
+# 仅允许组合根 api/app.py 与日志上下文中间件 api/middleware.py 访问 infrastructure
+API_INFRA_ALLOWLIST = {"api/app.py", "api/middleware.py"}
+API_AGENT_ALLOWLIST = {"api/app.py"}
+
+
+def test_layer_dependency_direction_matrix() -> None:
+    """全层依赖方向矩阵门禁：阻断 infrastructure 反向依赖、路由直连底层与未声明跨业务域耦合。"""
+    violations: list[str] = []
+
+    for path in sorted((PROJECT_ROOT / "infrastructure").rglob("*.py")):
+        rel = str(path.relative_to(PROJECT_ROOT))
+        for lineno, module in _iter_imported_modules(path):
+            root = module.split(".")[0]
+            if root in {"api", "application", "agent"}:
+                violations.append(f"{rel}:{lineno}: infrastructure must not import {module}")
+
+    for path in sorted((PROJECT_ROOT / "api").rglob("*.py")):
+        rel = str(path.relative_to(PROJECT_ROOT))
+        for lineno, module in _iter_imported_modules(path):
+            root = module.split(".")[0]
+            if root == "infrastructure" and rel not in API_INFRA_ALLOWLIST:
+                violations.append(f"{rel}:{lineno}: api module must not import {module}")
+            if root == "agent" and rel not in API_AGENT_ALLOWLIST:
+                violations.append(f"{rel}:{lineno}: api module must not import {module}")
+
+    for path in sorted((PROJECT_ROOT / "agent").rglob("*.py")):
+        rel_parts = path.relative_to(PROJECT_ROOT / "agent").parts
+        if len(rel_parts) < 2:
+            continue
+        src_domain = rel_parts[0]
+        rel = str(path.relative_to(PROJECT_ROOT))
+        for lineno, module in _iter_imported_modules(path):
+            parts = module.split(".")
+            if parts[0] == "api":
+                violations.append(f"{rel}:{lineno}: agent must not import {module}")
+            if parts[0] == "agent" and len(parts) >= 2:
+                dst_domain = parts[1]
+                if dst_domain != src_domain and (
+                    src_domain,
+                    dst_domain,
+                ) not in ALLOWED_CROSS_AGENT_IMPORTS:
+                    violations.append(
+                        f"{rel}:{lineno}: undeclared cross-agent import {src_domain} -> {dst_domain}"
+                    )
+
+    assert violations == [], "layer dependency violations: " + "; ".join(violations)
+
+
+def _extract_dependency_names(text: str) -> set[str]:
+    names: set[str] = set()
+    for match in re.finditer(r'"([A-Za-z0-9_.\-]+)(?:\[[^\]]*\])?[^"]*"', text):
+        candidate = match.group(1)
+        if candidate:
+            names.add(candidate.lower())
+    return names
+
+
+def test_pyproject_has_no_forbidden_dependencies() -> None:
+    text = (PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    lowered = text.lower()
+    for forbidden in FORBIDDEN_PACKAGES:
+        assert forbidden not in lowered, f"forbidden dependency present: {forbidden}"
+    names = _extract_dependency_names(text)
+    assert not (names & (FORBIDDEN_PACKAGES | {"prometheus", "mongo", "grafana"}))
+
+
+COMPLEXITY_ROOTS = ("api", "application", "domain", "infrastructure", "agent")
+MAX_NESTING_DEPTH = 4
+MAX_CYCLOMATIC_COMPLEXITY = 15
+CORE_MAX_NESTING_DEPTH = 3
+CORE_MAX_CYCLOMATIC_COMPLEXITY = 12
+CORE_FUNCTIONS = {
+    "build_workflow_views",
+    "_select_latest_run_records",
+    "_aggregate_nodes",
+    "_build_node_tree",
+    "stream_task_thinking",
+    "_validate_stream_preflight",
+    "_check_terminal_fallback",
+    "_stream_loop",
+    "execute",
+    "_handle_cancel",
+    "_handle_failure",
+    "_listen_loop",
+    "_listen_once",
+    "run_worker",
+    "lifespan",
+}
+_NESTING_NODES = (
+    ast.If,
+    ast.For,
+    ast.AsyncFor,
+    ast.While,
+    ast.Try,
+    ast.With,
+    ast.AsyncWith,
+    ast.ExceptHandler,
+)
+
+
+def _complexity_source_files() -> list[Path]:
+    files: list[Path] = []
+    for root in COMPLEXITY_ROOTS:
+        files.extend(sorted((PROJECT_ROOT / root).rglob("*.py")))
+    files.extend((PROJECT_ROOT / "main.py", PROJECT_ROOT / "worker_main.py"))
+    return files
+
+
+def _cyclomatic_complexity(node: ast.AST) -> int:
+    score = 1
+    for child in ast.walk(node):
+        if isinstance(
+            child,
+            (
+                ast.If,
+                ast.IfExp,
+                ast.For,
+                ast.AsyncFor,
+                ast.While,
+                ast.ExceptHandler,
+                ast.Assert,
+            ),
+        ):
+            score += 1
+        elif isinstance(child, ast.BoolOp):
+            score += len(child.values) - 1
+        elif isinstance(child, ast.comprehension):
+            score += len(child.ifs)
+    return score
+
+
+def _max_nesting_depth(node: ast.AST) -> int:
+    def walk(current: ast.AST, depth: int) -> int:
+        best = depth
+        for child in ast.iter_child_nodes(current):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            next_depth = depth + (1 if isinstance(child, _NESTING_NODES) else 0)
+            best = max(best, walk(child, next_depth))
+        return best
+
+    return walk(node, 0)
+
+
+def test_code_complexity_and_nesting_within_bounds() -> None:
+    violations: list[str] = []
+    found_core: set[str] = set()
+    for path in _complexity_source_files():
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        relative = path.relative_to(PROJECT_ROOT)
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            label = f"{relative}:{node.lineno}:{node.name}"
+            depth = _max_nesting_depth(node)
+            complexity = _cyclomatic_complexity(node)
+            if depth > MAX_NESTING_DEPTH:
+                violations.append(f"{label} nesting depth {depth} > {MAX_NESTING_DEPTH}")
+            if complexity > MAX_CYCLOMATIC_COMPLEXITY:
+                violations.append(
+                    f"{label} cyclomatic complexity {complexity} > {MAX_CYCLOMATIC_COMPLEXITY}"
+                )
+            if node.name in CORE_FUNCTIONS:
+                found_core.add(node.name)
+                if depth > CORE_MAX_NESTING_DEPTH:
+                    violations.append(
+                        f"{label} nesting depth {depth} > {CORE_MAX_NESTING_DEPTH}"
+                    )
+                if complexity > CORE_MAX_CYCLOMATIC_COMPLEXITY:
+                    violations.append(
+                        f"{label} cyclomatic complexity {complexity} > "
+                        f"{CORE_MAX_CYCLOMATIC_COMPLEXITY}"
+                    )
+    assert not violations, "complexity gate violations: " + "; ".join(violations)
+    assert CORE_FUNCTIONS <= found_core, (
+        f"core functions not found: {sorted(CORE_FUNCTIONS - found_core)}"
+    )

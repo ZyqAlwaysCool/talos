@@ -1,269 +1,319 @@
-"""CLI 工具测试."""
+"""Talos V2 CLI 与模板生成器测试套件。"""
 
 from __future__ import annotations
 
+import ast
 import os
+import re
+import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 import pytest
 
 # 将 talos 包加入 path
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT / "src"))
+
+_FORBIDDEN_BUSINESS_PATTERNS = [
+    re.compile(r"\bgat\b", re.IGNORECASE),
+    re.compile(r"gat[-_]agents", re.IGNORECASE),
+    re.compile(r"\btravel\b", re.IGNORECASE),
+    re.compile(r"economic_review|economic_summary", re.IGNORECASE),
+    re.compile(r"\bprocurement\b", re.IGNORECASE),
+    re.compile(r"\boss_gat\b", re.IGNORECASE),
+    re.compile(r"10\.10\.\d+\.\d+|internal\s+ca", re.IGNORECASE),
+    re.compile(r"\bpocketflow\b|\bcoze\b|\bdify\b", re.IGNORECASE),
+]
 
 
-def test_cli_help():
-    """talos --help 正常输出."""
-    import subprocess
+def _assert_generated_project_clean(project_dir: Path) -> None:
+    """校验生成项目的全部 Python 语法、Bash 语法、零业务词残留及自带架构门禁。"""
+    for py_file in sorted(project_dir.rglob("*.py")):
+        ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
 
+    for sh_file in sorted((project_dir / "scripts").glob("*.sh")):
+        assert os.access(sh_file, os.X_OK), f"脚本缺少可执行权限: {sh_file}"
+        res = subprocess.run(["bash", "-n", str(sh_file)], capture_output=True, text=True)
+        assert res.returncode == 0, f"脚本语法错误 {sh_file}: {res.stderr}"
+
+    # 扫描所有源码、配置与文档确保无业务词或内网地址残留
+    scan_suffixes = {".py", ".yml", ".yaml", ".toml", ".md", ".sh", ".example"}
+    for path in sorted(project_dir.rglob("*")):
+        if not path.is_file():
+            continue
+        if path.suffix not in scan_suffixes and not path.name.startswith(("Dockerfile", ".env")):
+            continue
+        # test_architecture_gates.py 自身包含禁用包名常量列表（如 pocketflow），跳过禁用词检查
+        if path.name == "test_architecture_gates.py":
+            continue
+        text = path.read_text(encoding="utf-8")
+        for pattern in _FORBIDDEN_BUSINESS_PATTERNS:
+            match = pattern.search(text)
+            assert match is None, (
+                f"文件 {path.relative_to(project_dir)} 存在残留词 '{match.group(0)}'"
+            )
+
+    # 直接运行生成工程自带的架构门禁测试
+    gate_test = project_dir / "tests" / "contract" / "test_architecture_gates.py"
+    gate_res = subprocess.run(
+        [sys.executable, "-m", "pytest", str(gate_test), "-q"],
+        capture_output=True,
+        text=True,
+        cwd=str(project_dir),
+    )
+    assert gate_res.returncode == 0, (
+        f"生成项目自带架构门禁失败:\n{gate_res.stdout}\n{gate_res.stderr}"
+    )
+
+
+def test_cli_help() -> None:
+    """talos --help 与子命令帮助正常输出。"""
     result = subprocess.run(
         ["uv", "run", "talos", "--help"],
         capture_output=True,
         text=True,
-        cwd=str(Path(__file__).resolve().parents[1]),
+        cwd=str(REPO_ROOT),
     )
     assert result.returncode == 0
     assert "new" in result.stdout
     assert "create" in result.stdout
 
-
-def test_cli_create_agent_help():
-    """talos create agent --help 正常输出."""
-    import subprocess
-
-    result = subprocess.run(
+    sub = subprocess.run(
         ["uv", "run", "talos", "create", "agent", "--help"],
         capture_output=True,
         text=True,
-        cwd=str(Path(__file__).resolve().parents[1]),
+        cwd=str(REPO_ROOT),
     )
-    assert result.returncode == 0
-    assert "NAME" in result.stdout
+    assert sub.returncode == 0
+    assert "NAME" in sub.stdout
 
 
-def test_generate_agent_simple(tmp_path: Path):
-    """talos create agent 生成 Simple Agent (无交互式选择, 直接调用 generator)."""
-    from talos.generators.agent import generate_agent
+def test_cli_new_noninteractive_and_create_agent(tmp_path: Path) -> None:
+    """非交互 CLI `talos new --yes` 与 `talos create agent` 端到端验证。"""
+    res = subprocess.run(
+        [
+            "uv",
+            "run",
+            "--project",
+            str(REPO_ROOT),
+            "talos",
+            "new",
+            "demo-agent",
+            "--template",
+            "full",
+            "--port",
+            "18080",
+            "--queues",
+            "interactive:6,batch:2",
+            "--yes",
+        ],
+        capture_output=True,
+        text=True,
+        cwd=str(tmp_path),
+    )
+    assert res.returncode == 0, f"talos new 失败: {res.stdout}\n{res.stderr}"
+    project_dir = tmp_path / "demo-agent"
+    assert project_dir.is_dir()
 
-    original_cwd = Path.cwd()
-    try:
-        os.chdir(tmp_path)
-        (tmp_path / "agents").mkdir()
-        generate_agent("test_bot", agent_type="simple")
+    create_res = subprocess.run(
+        [
+            "uv",
+            "run",
+            "--project",
+            str(REPO_ROOT),
+            "talos",
+            "create",
+            "agent",
+            "invoice-review",
+            "--type",
+            "workflow",
+            "--queue",
+            "batch",
+        ],
+        capture_output=True,
+        text=True,
+        cwd=str(project_dir),
+    )
+    assert create_res.returncode == 0, (
+        f"talos create agent 失败: {create_res.stdout}\n{create_res.stderr}"
+    )
+    assert (project_dir / "agent" / "invoice_review" / "__init__.py").is_file()
+    assert (project_dir / "agent" / "invoice_review" / "schemas.py").is_file()
+    assert (project_dir / "agent" / "invoice_review" / "graph.py").is_file()
+    assert (project_dir / "prompts" / "invoice_review" / "default.md").is_file()
+    assert (project_dir / "tests" / "unit" / "test_invoice_review.py").is_file()
 
-        agent_dir = tmp_path / "agents" / "test_bot"
-        assert agent_dir.is_dir()
-        assert (agent_dir / "__init__.py").exists()
-        assert (agent_dir / "constants.py").exists()
-        assert (agent_dir / "router.py").exists()
-        assert (agent_dir / "service.py").exists()
-        assert (agent_dir / "schemas.py").exists()
-        assert (agent_dir / "repository" / "task_repository.py").exists()
-
-        # Simple 类型不应有 workflow
-        assert not (agent_dir / "workflow" / "task_entry.py").exists()
-
-        # 验证常量内容
-        constants = (agent_dir / "constants.py").read_text()
-        assert "TEST_BOT_TASK" in constants
-
-        # 验证 router 内容
-        router = (agent_dir / "router.py").read_text()
-        assert "test_bot_router" in router
-        assert "TestBotService" in router
-    finally:
-        os.chdir(original_cwd)
-
-
-def test_generate_agent_workflow(tmp_path: Path):
-    """talos create agent 生成 Workflow Agent."""
-    from talos.generators.agent import generate_agent
-
-    original_cwd = Path.cwd()
-    try:
-        os.chdir(tmp_path)
-        (tmp_path / "agents").mkdir()
-        generate_agent("invoice_review", agent_type="workflow")
-
-        agent_dir = tmp_path / "agents" / "invoice_review"
-        assert agent_dir.is_dir()
-        assert (agent_dir / "workflow" / "flow.py").exists()
-        assert (agent_dir / "workflow" / "task_entry.py").exists()
-        assert (agent_dir / "workflow" / "nodes" / "__init__.py").exists()
-        assert (agent_dir / "prompts" / "invoice_review" / "default.md").exists()
-
-        # 验证 task_entry 注册逻辑
-        task_entry = (agent_dir / "workflow" / "task_entry.py").read_text()
-        assert "run_invoice_review_task" in task_entry
-        assert 'task_registry.register("run_invoice_review_task"' in task_entry
-        assert "collection_registry.register" in task_entry
-    finally:
-        os.chdir(original_cwd)
+    _assert_generated_project_clean(project_dir)
 
 
-def test_generate_agent_duplicate_dir(tmp_path: Path):
-    """重复创建同名 Agent 应报错."""
-    from talos.generators.agent import generate_agent
+def test_project_generator_invalid_template(tmp_path: Path) -> None:
+    """非法模板名称应报错退出。"""
+    from talos.generators.project import generate_project
 
     original_cwd = Path.cwd()
     try:
         os.chdir(tmp_path)
-        (tmp_path / "agents").mkdir()
-        generate_agent("my_agent")
         with pytest.raises(SystemExit):
-            generate_agent("my_agent")
+            generate_project({"project_name": "bad-proj", "template": "nonexistent"})
     finally:
         os.chdir(original_cwd)
 
 
-def test_project_generator_missing_template(tmp_path: Path):
-    """模板不存在时应报错."""
+def test_generate_minimal_project(tmp_path: Path) -> None:
+    """生成 Minimal 模板：单 PG 底座、无 AI/RAG/Auth 冗余模块且通过架构门禁。"""
     from talos.generators.project import generate_project
 
     original_cwd = Path.cwd()
     try:
         os.chdir(tmp_path)
-        context = {
-            "project_name": "test-proj",
-            "project_slug": "test_proj",
-            "template": "nonexistent",
-            "llm_provider": "openai",
-            "auth_enabled": False,
-            "mongo_db_name": "test_db",
-            "server_port": 19999,
-            "redis_queue_prefix": "test",
-        }
+        generate_project(
+            {
+                "project_name": "my-minimal-agent",
+                "template": "minimal",
+                "auth_enabled": False,
+                "pg_db_name": "my_minimal_db",
+                "server_port": 18888,
+                "worker_queues": "interactive:4,batch:2",
+            }
+        )
+        project_dir = tmp_path / "my-minimal-agent"
+        assert (project_dir / "main.py").is_file()
+        assert (project_dir / "worker_main.py").is_file()
+        assert (project_dir / "alembic.ini").is_file()
+        assert (project_dir / "AGENTS.md").is_file()
+        assert (project_dir / "Dockerfile").is_file()
+        assert (project_dir / "Dockerfile.arm64").is_file()
+        assert (project_dir / "docker-compose.yml").is_file()
+        assert (project_dir / "docker-compose.arm64.yml").is_file()
+        assert (project_dir / "migrations" / "versions" / "0001_initial_schema.py").is_file()
+        assert (project_dir / "domain" / "ports.py").is_file()
+        assert (project_dir / "infrastructure" / "concurrency.py").is_file()
+        assert (project_dir / "infrastructure" / "database" / "bootstrap.py").is_file()
+        assert (project_dir / "infrastructure" / "queue" / "procrastinate_app.py").is_file()
+        assert (project_dir / "infrastructure" / "streaming" / "pg_event_store.py").is_file()
+        assert (project_dir / "agent" / "text_processor" / "graph.py").is_file()
+
+        # Minimal 且未开鉴权时，不含 AI / RAG / Auth 模块
+        assert not (project_dir / "infrastructure" / "ai").exists()
+        assert not (project_dir / "prompts").exists()
+        assert not (project_dir / "api" / "routers" / "auth.py").exists()
+        assert not (project_dir / "core").exists()
+        assert not (project_dir / "agents").exists()
+
+        pyproject = (project_dir / "pyproject.toml").read_text(encoding="utf-8")
+        assert 'name = "my_minimal_agent"' in pyproject
+        assert "procrastinate" in pyproject
+        assert "pydantic-ai" not in pyproject
+
+        env_example = (project_dir / ".env.example").read_text(encoding="utf-8")
+        assert "SERVER_PORT=18888" in env_example
+        assert "PG_DB=my_minimal_db" in env_example
+        assert "WORKER_QUEUES=interactive:4,batch:2" in env_example
+
+        compose = (project_dir / "docker-compose.yml").read_text(encoding="utf-8")
+        assert "my-minimal-agent-api:" in compose
+        assert "${API_PORT:-18888}:18888" in compose
+        assert "TZ: ${TZ:-Asia/Shanghai}" in compose
+
+        _assert_generated_project_clean(project_dir)
+    finally:
+        os.chdir(original_cwd)
+
+
+def test_generate_standard_project_with_env_local(tmp_path: Path) -> None:
+    """生成 Standard 模板：含 pydantic-ai/graph + StepTracer，且支持自动生成 .env.local。"""
+    from talos.generators.project import generate_project
+
+    original_cwd = Path.cwd()
+    try:
+        os.chdir(tmp_path)
+        generate_project(
+            {
+                "project_name": "std-agent",
+                "template": "standard",
+                "auth_enabled": False,
+                "llm_provider": "openai",
+                "llm_configured": True,
+                "llm_base_url": "https://api.example.com/v1",
+                "llm_api_key": "sk-test-123",
+                "llm_model_name": "qwen3-max",
+                "pg_db_name": "std_agent_db",
+                "server_port": 19999,
+            }
+        )
+        project_dir = tmp_path / "std-agent"
+        assert (project_dir / "infrastructure" / "ai" / "llm.py").is_file()
+        assert (project_dir / "infrastructure" / "ai" / "prompt.py").is_file()
+        assert (project_dir / "infrastructure" / "ai" / "trace.py").is_file()
+        assert (project_dir / "prompts" / "text_processor" / "default.md").is_file()
+        assert not (project_dir / "infrastructure" / "ai" / "rag.py").exists()
+        assert not (project_dir / "infrastructure" / "ai" / "docs.py").exists()
+        assert not (project_dir / "api" / "routers" / "auth.py").exists()
+
+        env_local = (project_dir / ".env.local").read_text(encoding="utf-8")
+        assert "PG_DB=std_agent_db" in env_local
+        assert "LLM_BASE_URL=https://api.example.com/v1" in env_local
+        assert "LLM_API_KEY=sk-test-123" in env_local
+        assert "LLM_MODEL=qwen3-max" in env_local
+
+        _assert_generated_project_clean(project_dir)
+    finally:
+        os.chdir(original_cwd)
+
+
+def test_generate_full_project_and_duplicate_agent_guard(tmp_path: Path) -> None:
+    """生成 Full 模板（含 RAG/Docs/Auth）并验证 create agent 幂等防重保护。"""
+    from talos.generators.agent import generate_agent
+    from talos.generators.project import generate_project
+
+    original_cwd = Path.cwd()
+    try:
+        os.chdir(tmp_path)
+        generate_project(
+            {
+                "project_name": "full-agent",
+                "template": "full",
+                "auth_enabled": True,
+                "pg_db_name": "full_agent_db",
+                "server_port": 19999,
+            }
+        )
+        project_dir = tmp_path / "full-agent"
+        assert (project_dir / "infrastructure" / "ai" / "rag.py").is_file()
+        assert (project_dir / "infrastructure" / "ai" / "docs.py").is_file()
+        assert (project_dir / "api" / "routers" / "auth.py").is_file()
+        assert (project_dir / "application" / "auth_service.py").is_file()
+        assert (project_dir / "infrastructure" / "database" / "auth_repo.py").is_file()
+
+        os.chdir(project_dir)
+        generate_agent("doc_auditor", agent_type="simple", queue_name="interactive")
+        assert (project_dir / "agent" / "doc_auditor" / "graph.py").is_file()
         with pytest.raises(SystemExit):
-            generate_project(context)
+            generate_agent("doc_auditor", agent_type="simple")
+
+        _assert_generated_project_clean(project_dir)
     finally:
         os.chdir(original_cwd)
 
 
-def test_naming_conventions():
-    """命名转换正确性."""
-    # 验证 snake_case → PascalCase 转换
-    assert "".join(word.capitalize() for word in "hello_world".split("_")) == "HelloWorld"
-    assert "".join(word.capitalize() for word in "text_processor".split("_")) == "TextProcessor"
-
-
-def test_generate_minimal_project(tmp_path: Path):
-    """生成 Minimal 模板项目，验证目录结构和文件内容."""
+def test_generate_agent_inside_minimal_project(tmp_path: Path) -> None:
+    """在 Minimal 项目中生成新 Agent 时自动适配纯确定性骨架（不导入 infrastructure.ai）。"""
+    from talos.generators.agent import generate_agent
     from talos.generators.project import generate_project
 
     original_cwd = Path.cwd()
     try:
         os.chdir(tmp_path)
-        context = {
-            "project_name": "my-test-agent",
-            "project_slug": "my_test_agent",
-            "template": "minimal",
-            "llm_provider": "openai",
-            "auth_enabled": False,
-            "mongo_db_name": "my_test_db",
-            "server_port": 18888,
-            "redis_queue_prefix": "my_test_queue",
-        }
-        generate_project(context)
-
-        project_dir = tmp_path / "my-test-agent"
-        assert project_dir.is_dir(), "项目目录应存在"
-
-        # 核心文件
-        assert (project_dir / "pyproject.toml").exists()
-        assert (project_dir / ".env.example").exists()
-        assert (project_dir / ".gitignore").exists()
-        assert (project_dir / "Dockerfile").exists()
-        assert (project_dir / "docker-compose.yml").exists()
-        assert (project_dir / "main.py").exists()
-        assert (project_dir / "worker_main.py").exists()
-
-        # core/ 模块
-        core_dir = project_dir / "core"
-        assert (core_dir / "config" / "config_center.py").exists()
-        assert (core_dir / "config" / "error_codes.py").exists()
-        assert (core_dir / "exceptions" / "exceptions.py").exists()
-        assert (core_dir / "logging" / "logger.py").exists()
-        assert (core_dir / "middleware" / "base.py").exists()
-        assert (core_dir / "schemas" / "base_resp_model_define.py").exists()
-        assert (core_dir / "storage" / "mongo_storage.py").exists()
-        assert (core_dir / "task" / "worker.py").exists()
-        assert (core_dir / "task" / "worker_manager.py").exists()
-        assert (core_dir / "task" / "factory.py").exists()
-        assert (core_dir / "task" / "registry.py").exists()
-
-        # text_processor Agent
-        agent_dir = project_dir / "agents" / "text_processor"
-        assert (agent_dir / "router.py").exists()
-        assert (agent_dir / "service.py").exists()
-        assert (agent_dir / "schemas.py").exists()
-        assert (agent_dir / "constants.py").exists()
-        assert (agent_dir / "workflow" / "flow.py").exists()
-        assert (agent_dir / "workflow" / "task_entry.py").exists()
-        assert (agent_dir / "workflow" / "nodes" / "preprocess.py").exists()
-        assert (agent_dir / "workflow" / "nodes" / "summarize.py").exists()
-        assert (agent_dir / "prompts" / "text_processor" / "summarize.md").exists()
-
-        # scripts/
-        assert (project_dir / "scripts" / "start.sh").exists()
-        assert (project_dir / "scripts" / "stop.sh").exists()
-
-        # 验证 Jinja2 变量替换
-        pyproject = (project_dir / "pyproject.toml").read_text()
-        assert "my_test_agent" in pyproject
-
-        env_example = (project_dir / ".env.example").read_text()
-        assert "TALOS_SVR_PORT=18888" in env_example
-        assert "TALOS_MONGO_DATABASE=my_test_db" in env_example
-        assert "my_test_queue" in env_example
-
-        docker_compose = (project_dir / "docker-compose.yml").read_text()
-        assert '"18888:18888"' in docker_compose
-
-        config_center = (core_dir / "config" / "config_center.py").read_text()
-        assert 'Field("my_test_db"' in config_center
-        assert 'Field(18888' in config_center
-
-        # 验证零业务词残留
-        all_text = ""
-        for f in project_dir.rglob("*.py"):
-            all_text += f.read_text()
-        for f in project_dir.rglob("*.yml"):
-            all_text += f.read_text()
-        for f in project_dir.rglob("*.md"):
-            all_text += f.read_text()
-
-        business_words = ["gat", "GAT", "travel", "economic_review", "contract", "oss_gat"]
-        for word in business_words:
-            assert word not in all_text, f"业务词残留: {word}"
-
-    finally:
-        os.chdir(original_cwd)
-
-def test_generate_standard_project(tmp_path: Path):
-    """生成 Standard 模板，验证 infra 模块存在且无业务词残留."""
-    from talos.generators.project import generate_project
-    original_cwd = Path.cwd()
-    try:
-        os.chdir(tmp_path)
-        context = {
-            "project_name": "test-standard",
-            "project_slug": "test_standard",
-            "template": "standard",
-            "llm_provider": "anthropic",
-            "auth_enabled": False,
-            "mongo_db_name": "test_db",
-            "server_port": 19999,
-            "redis_queue_prefix": "test_std",
-        }
-        generate_project(context)
-        project_dir = tmp_path / "test-standard"
-        assert project_dir.is_dir()
-        assert (project_dir / "core" / "task" / "worker.py").exists()
-        infra_dir = project_dir / "agents" / "infra"
-        assert (infra_dir / "llm" / "executor.py").exists()
-        assert (infra_dir / "llm" / "thinking" / "runtime.py").exists()
-        assert (infra_dir / "workflow_archive" / "integration.py").exists()
-        assert not (infra_dir / "sse" / "router.py").exists()
+        generate_project({"project_name": "min-proj", "template": "minimal"})
+        project_dir = tmp_path / "min-proj"
+        os.chdir(project_dir)
+        generate_agent("rule-checker", agent_type="workflow", queue_name="batch")
+        graph_text = (project_dir / "agent" / "rule_checker" / "graph.py").read_text(
+            encoding="utf-8"
+        )
+        assert "infrastructure.ai" not in graph_text
+        assert "def run_rule_checker" in graph_text
+        _assert_generated_project_clean(project_dir)
     finally:
         os.chdir(original_cwd)

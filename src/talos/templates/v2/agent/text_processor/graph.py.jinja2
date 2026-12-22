@@ -1,0 +1,137 @@
+"""text_processor 示例智能体执行逻辑{% if include_ai %}（基于 pydantic-graph 有向图与 LLMClient）{% else %}（纯确定性处理）{% endif %}。"""
+
+from __future__ import annotations
+
+import re
+{%- if include_ai %}
+from dataclasses import dataclass
+
+from pydantic import BaseModel, Field
+from pydantic_graph import Graph, GraphBuilder, StepContext
+{%- endif %}
+
+from agent.text_processor.schemas import TextProcessorResult, TextProcessorTaskMetadata
+{%- if include_ai %}
+from infrastructure.ai.llm import LLMClient
+from infrastructure.ai.trace import StepTracer
+{%- endif %}
+
+_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]{2,}")
+
+
+def _extract_keywords(text: str, *, limit: int = 5) -> list[str]:
+    """基于词频提取确定性关键词列表（用于无 LLM 场景与本地降级）。"""
+    freq: dict[str, int] = {}
+    for token in _TOKEN_RE.findall(text):
+        key = token.lower()
+        freq[key] = freq.get(key, 0) + 1
+    ranked = sorted(freq.items(), key=lambda item: (-item[1], item[0]))
+    return [word for word, _ in ranked[:limit]]
+
+
+def run_deterministic_text_processor(meta: TextProcessorTaskMetadata) -> TextProcessorResult:
+    """不依赖外部 LLM 的确定性文本处理逻辑。"""
+    cleaned = " ".join(meta.text.split())
+    words = cleaned.split()
+    keywords = _extract_keywords(cleaned)
+    if meta.mode == "normalize":
+        summary = cleaned
+    elif meta.mode == "keywords":
+        summary = ", ".join(keywords) if keywords else cleaned[:120]
+    else:
+        summary = cleaned if len(cleaned) <= 120 else f"{cleaned[:120]}..."
+    return TextProcessorResult(
+        mode=meta.mode,
+        summary=summary,
+        word_count=len(words),
+        char_count=len(cleaned),
+        keywords=keywords,
+        used_llm=False,
+    )
+{%- if include_ai %}
+
+
+class _LLMTextAnalysis(BaseModel):
+    """大模型结构化文本分析输出。"""
+
+    summary: str = Field(..., description="处理后的结果或摘要")
+    keywords: list[str] = Field(default_factory=list, description="关键主题词")
+
+
+@dataclass
+class TextProcessorState:
+    """text_processor 图运行状态。"""
+
+    meta: TextProcessorTaskMetadata
+    cleaned_text: str = ""
+    word_count: int = 0
+    char_count: int = 0
+
+
+@dataclass
+class TextProcessorDeps:
+    """text_processor 图运行时依赖。"""
+
+    llm: LLMClient
+    tracer: StepTracer
+    use_llm: bool = True
+
+
+def build_text_processor_graph() -> Graph[
+    TextProcessorState, TextProcessorDeps, None, TextProcessorResult
+]:
+    """构建两阶段文本处理有向图：确定性预处理 -> LLM 分析（未配置密钥时自动降级）。"""
+    g = GraphBuilder(
+        state_type=TextProcessorState,
+        deps_type=TextProcessorDeps,
+        output_type=TextProcessorResult,
+    )
+
+    @g.step
+    async def preprocess(
+        ctx: StepContext[TextProcessorState, TextProcessorDeps, None],
+    ) -> None:
+        async with ctx.deps.tracer.step("preprocess", "文本预处理与统计", progress=30):
+            cleaned = " ".join(ctx.state.meta.text.split())
+            ctx.state.cleaned_text = cleaned
+            ctx.state.word_count = len(cleaned.split())
+            ctx.state.char_count = len(cleaned)
+
+    @g.step
+    async def analyze(
+        ctx: StepContext[TextProcessorState, TextProcessorDeps, None],
+    ) -> TextProcessorResult:
+        if not ctx.deps.use_llm:
+            fallback = run_deterministic_text_processor(ctx.state.meta)
+            await ctx.deps.tracer.emit_narrative(
+                "local_fallback",
+                "本地确定性分析",
+                f"未配置 LLM_API_KEY，已使用本地确定性模式完成 {fallback.mode} 处理。",
+                progress=90,
+            )
+            return fallback
+
+        async with ctx.deps.tracer.step("llm_analyze", "大模型智能分析", progress=90):
+            analysis = await ctx.deps.llm.run(
+                "default",
+                {"mode": ctx.state.meta.mode, "text": ctx.state.cleaned_text},
+                _LLMTextAnalysis,
+                thinking=True,
+                display_name="文本智能分析",
+            )
+            return TextProcessorResult(
+                mode=ctx.state.meta.mode,
+                summary=analysis.summary,
+                word_count=ctx.state.word_count,
+                char_count=ctx.state.char_count,
+                keywords=analysis.keywords,
+                used_llm=True,
+            )
+
+    g.add(
+        g.edge_from(g.start_node).to(preprocess),
+        g.edge_from(preprocess).to(analyze),
+        g.edge_from(analyze).to(g.end_node),
+    )
+    return g.build()
+{%- endif %}

@@ -1,32 +1,67 @@
-"""talos create — 在已有项目中生成代码骨架."""
+"""talos create — 在已有 V2 项目中生成业务域 Agent 骨架。"""
 
 from __future__ import annotations
+
+from typing import Annotated
 
 import questionary
 import typer
 from questionary import Choice
 from rich.console import Console
 
-from talos.generators.agent import generate_agent
+from talos.generators.agent import VALID_AGENT_TYPES, generate_agent
 
 create_app = typer.Typer(help="在已有项目中生成代码骨架", no_args_is_help=True)
 console = Console()
 
 
 @create_app.command(name="agent")
-def create_agent(name: str) -> None:
-    """在已有项目中创建新的 Agent 骨架."""
-    agent_type = questionary.select(
-        "选择 Agent 类型:",
-        choices=[
-            Choice(title="Simple — router + service + 单个 LLM 调用", value="simple"),
-            Choice(title="Workflow — router + service + DAG 工作流 + 多节点", value="workflow"),
-        ],
-        use_indicator=True,
-    ).ask()
+def create_agent(
+    name: Annotated[str, typer.Argument(help="新 Agent 业务域名称（如 invoice-review）")],
+    agent_type: Annotated[
+        str | None,
+        typer.Option("--type", "-t", help="Agent 类型: simple / workflow"),
+    ] = None,
+    queue: Annotated[
+        str | None,
+        typer.Option("--queue", "-q", help="绑定的逻辑队列名（如 interactive / batch）"),
+    ] = None,
+) -> None:
+    """在已有 V2 项目中创建新的 `agent/<name>/` 业务域骨架。"""
+    if agent_type is not None:
+        resolved_type = agent_type.strip().lower()
+        if resolved_type not in VALID_AGENT_TYPES:
+            console.print(f"[red]无效的类型 '{agent_type}'，可选: simple / workflow[/red]")
+            raise typer.Exit(1)
+    else:
+        resolved_type = questionary.select(
+            "选择 Agent 类型:",
+            choices=[
+                Choice(
+                    title="Workflow — 多阶段 pydantic-graph DAG + StepTracer（推荐）",
+                    value="workflow",
+                ),
+                Choice(title="Simple   — 单步图节点 / 单次 LLM 调用", value="simple"),
+            ],
+            use_indicator=True,
+        ).ask()
+        if resolved_type is None:
+            console.print("[yellow]已取消[/yellow]")
+            raise typer.Exit(0)
 
-    if agent_type is None:
-        console.print("[yellow]已取消[/yellow]")
-        raise typer.Exit(0)
+    if queue is not None:
+        resolved_queue = queue.strip()
+    else:
+        resolved_queue = questionary.select(
+            "选择绑定的逻辑队列:",
+            choices=[
+                Choice(title="interactive — 短/中耗时交互型任务（默认）", value="interactive"),
+                Choice(title="batch       — 长耗时批量型任务", value="batch"),
+            ],
+            use_indicator=True,
+        ).ask()
+        if resolved_queue is None:
+            console.print("[yellow]已取消[/yellow]")
+            raise typer.Exit(0)
 
-    generate_agent(name, agent_type=agent_type)
+    generate_agent(name, agent_type=resolved_type, queue_name=resolved_queue)

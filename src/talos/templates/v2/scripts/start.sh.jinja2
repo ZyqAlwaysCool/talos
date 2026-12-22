@@ -1,0 +1,250 @@
+#!/usr/bin/env bash
+# 非 Docker 化服务启动脚本：执行数据库迁移并以后台方式启动 API 与 Worker 进程。
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+RUN_DIR="${PROJECT_ROOT}/.run"
+
+START_API=true
+START_WORKER=true
+SKIP_MIGRATE=false
+ENV_FILE=""
+WAIT_TIMEOUT=15
+
+usage() {
+  cat <<'EOF'
+用法: ./scripts/start.sh [选项]
+
+启停非 Docker 化服务（默认先执行 Alembic 迁移，再同时启动 API 与 Worker）。
+
+选项:
+  --api-only             仅启动 API 服务
+  --worker-only          仅启动 Worker 服务
+  --skip-migrate         跳过启动前的数据库迁移 (alembic upgrade head)
+  --env-file <path>      额外加载指定环境变量文件（默认自动加载 .env 与 .env.local）
+  --wait-timeout <sec>   启动健康检查超时秒数（默认: 15）
+  -h, --help             显示帮助信息
+
+示例:
+  ./scripts/start.sh
+  ./scripts/start.sh --skip-migrate --api-only
+  ./scripts/start.sh --env-file .env.prod
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --api-only)
+      START_API=true
+      START_WORKER=false
+      shift
+      ;;
+    --worker-only)
+      START_API=false
+      START_WORKER=true
+      shift
+      ;;
+    --skip-migrate)
+      SKIP_MIGRATE=true
+      shift
+      ;;
+    --env-file)
+      [[ $# -ge 2 ]] || { echo "[ERROR] --env-file 需要指定路径" >&2; exit 2; }
+      ENV_FILE="$2"
+      shift 2
+      ;;
+    --wait-timeout)
+      [[ $# -ge 2 ]] || { echo "[ERROR] --wait-timeout 需要指定秒数" >&2; exit 2; }
+      WAIT_TIMEOUT="$2"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "[ERROR] 未知参数: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+cd "${PROJECT_ROOT}"
+
+# 按行安全解析 KEY=VALUE 并导出（避免 bash source 破坏未加引号的 JSON 配置值）
+load_env_file() {
+  local file="$1"
+  [[ -f "${file}" ]] || return 0
+  local line key val
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line="${line%$'\r'}"
+    [[ "${line}" =~ ^[[:space:]]*($|#) ]] && continue
+    [[ "${line}" == *"="* ]] || continue
+    key="${line%%=*}"
+    val="${line#*=}"
+    key="${key#"${key%%[![:space:]]*}"}"
+    key="${key%"${key##*[![:space:]]}"}"
+    key="${key#export }"
+    key="${key#"${key%%[![:space:]]*}"}"
+    [[ "${key}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+    val="${val#"${val%%[![:space:]]*}"}"
+    val="${val%"${val##*[![:space:]]}"}"
+    if [[ ${#val} -ge 2 ]] && [[ ( "${val:0:1}" == "'" && "${val: -1}" == "'" ) || ( "${val:0:1}" == '"' && "${val: -1}" == '"' ) ]]; then
+      val="${val:1:${#val}-2}"
+    fi
+    export "${key}=${val}"
+  done < "${file}"
+}
+
+load_env_file "${PROJECT_ROOT}/.env"
+load_env_file "${PROJECT_ROOT}/.env.local"
+if [[ -n "${ENV_FILE}" ]]; then
+  if [[ ! -f "${ENV_FILE}" ]]; then
+    echo "[ERROR] 指定的环境变量文件不存在: ${ENV_FILE}" >&2
+    exit 1
+  fi
+  load_env_file "${ENV_FILE}"
+fi
+
+# 探测 Python 与 Alembic 可执行命令（优先项目 .venv，其次 uv run，再回退系统环境）
+resolve_runner() {
+  if [[ -x "${PROJECT_ROOT}/.venv/bin/python" ]]; then
+    PYTHON_CMD=("${PROJECT_ROOT}/.venv/bin/python")
+    ALEMBIC_CMD=("${PROJECT_ROOT}/.venv/bin/alembic")
+  elif command -v uv >/dev/null 2>&1; then
+    PYTHON_CMD=(uv run python)
+    ALEMBIC_CMD=(uv run alembic)
+  elif command -v python3 >/dev/null 2>&1; then
+    PYTHON_CMD=(python3)
+    ALEMBIC_CMD=(alembic)
+  else
+    echo "[ERROR] 未找到可用的 .venv/bin/python、uv 或 python3" >&2
+    exit 1
+  fi
+}
+
+resolve_runner
+
+LOG_DIR="${LOG_DIR:-logs}"
+LOCAL_STORAGE_DIR="${LOCAL_STORAGE_DIR:-data/uploads}"
+SERVER_PORT="${SERVER_PORT:-{{ server_port }}}"
+mkdir -p "${RUN_DIR}" "${LOG_DIR}" "${LOCAL_STORAGE_DIR}"
+
+is_pid_running() {
+  local pid="$1"
+  [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null
+}
+
+check_not_running() {
+  local name="$1"
+  local pid_file="${RUN_DIR}/${name}.pid"
+  if [[ -f "${pid_file}" ]]; then
+    local old_pid
+    old_pid="$(tr -d '[:space:]' < "${pid_file}")"
+    if is_pid_running "${old_pid}"; then
+      echo "[ERROR] ${name} 服务已在运行中 (PID=${old_pid})，请先执行 ./scripts/stop.sh" >&2
+      exit 1
+    fi
+    rm -f "${pid_file}"
+  fi
+}
+
+if [[ "${START_API}" == true ]]; then
+  check_not_running "api"
+fi
+if [[ "${START_WORKER}" == true ]]; then
+  check_not_running "worker"
+fi
+
+if [[ "${SKIP_MIGRATE}" == false ]]; then
+  echo "[INFO] 正在执行数据库迁移 (alembic upgrade head)..."
+  "${ALEMBIC_CMD[@]}" upgrade head
+fi
+
+start_service() {
+  local name="$1"
+  local entry="$2"
+  local pid_file="${RUN_DIR}/${name}.pid"
+  local console_log="${LOG_DIR}/${name}_console.log"
+  local app_log="${LOG_DIR}/app_${name}_$(date +%F).log"
+
+  echo "[INFO] 正在启动 ${name} (${entry})..."
+  # 后台启动默认关闭 Loguru stderr 输出，常规日志统一按天写入 app_${name}_YYYY-MM-DD.log；
+  # ${name}_console.log 仅兜底捕获启动期崩溃堆栈与未拦截输出
+  LOG_CONSOLE_ENABLED="${LOG_CONSOLE_ENABLED:-false}" \
+    nohup "${PYTHON_CMD[@]}" "${entry}" >> "${console_log}" 2>&1 < /dev/null &
+  local pid=$!
+  echo "${pid}" > "${pid_file}"
+  echo "[INFO] ${name} 已启动，PID=${pid}，应用日志=${app_log}（启动异常兜底=${console_log}）"
+}
+
+show_recent_crash_logs() {
+  local name="$1"
+  local console_log="${LOG_DIR}/${name}_console.log"
+  local app_log="${LOG_DIR}/app_${name}_$(date +%F).log"
+  if [[ -s "${console_log}" ]]; then
+    tail -n 30 "${console_log}" >&2 || true
+  fi
+  if [[ -s "${app_log}" ]]; then
+    tail -n 30 "${app_log}" >&2 || true
+  fi
+}
+
+wait_api_ready() {
+  local pid_file="${RUN_DIR}/api.pid"
+  local pid
+  pid="$(cat "${pid_file}")"
+  local url="http://127.0.0.1:${SERVER_PORT}/health"
+  local elapsed=0
+
+  while (( elapsed < WAIT_TIMEOUT )); do
+    if ! is_pid_running "${pid}"; then
+      echo "[ERROR] API 进程已异常退出，最近日志如下：" >&2
+      show_recent_crash_logs "api"
+      rm -f "${pid_file}"
+      return 1
+    fi
+    if "${PYTHON_CMD[@]}" -c "import sys, urllib.request; r = urllib.request.urlopen('${url}', timeout=2); sys.exit(0 if r.status == 200 else 1)" 2>/dev/null; then
+      echo "[OK] API 健康检查通过: ${url}"
+      return 0
+    fi
+    sleep 1
+    elapsed=$((elapsed + 1))
+  done
+
+  echo "[WARN] API 进程存活 (PID=${pid})，但在 ${WAIT_TIMEOUT}s 内未通过 /health 就绪检查，请查看 ${LOG_DIR}/app_api_$(date +%F).log" >&2
+  return 1
+}
+
+wait_worker_alive() {
+  local pid_file="${RUN_DIR}/worker.pid"
+  local pid
+  pid="$(cat "${pid_file}")"
+  sleep 2
+  if ! is_pid_running "${pid}"; then
+    echo "[ERROR] Worker 进程已异常退出，最近日志如下：" >&2
+    show_recent_crash_logs "worker"
+    rm -f "${pid_file}"
+    return 1
+  fi
+  echo "[OK] Worker 进程运行正常 (PID=${pid})"
+}
+
+if [[ "${START_API}" == true ]]; then
+  start_service "api" "main.py"
+fi
+if [[ "${START_WORKER}" == true ]]; then
+  start_service "worker" "worker_main.py"
+fi
+
+if [[ "${START_API}" == true ]]; then
+  wait_api_ready
+fi
+if [[ "${START_WORKER}" == true ]]; then
+  wait_worker_alive
+fi
+
+echo "[OK] 非 Docker 服务启动完成。日志目录: ${LOG_DIR}，停止命令: ./scripts/stop.sh"

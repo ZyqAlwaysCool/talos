@@ -1,0 +1,30 @@
+FROM python:3.10-slim
+
+ARG PIP_INDEX_URL={{ pip_index_url }}
+ARG UV_INDEX_URL={{ uv_index_url }}
+
+ENV PIP_INDEX_URL=${PIP_INDEX_URL} \
+    UV_INDEX_URL=${UV_INDEX_URL} \
+    UV_PYTHON_DOWNLOADS=never
+
+RUN pip install --no-cache-dir uv
+
+RUN uv venv /opt/venv --python=/usr/local/bin/python
+
+ENV VIRTUAL_ENV=/opt/venv \
+    PATH="/opt/venv/bin:$PATH"
+
+WORKDIR /app
+
+COPY pyproject.toml uv.loc[k] ./
+RUN if [ -f uv.lock ]; then uv sync --frozen --no-dev --no-install-project --active; else uv sync --no-dev --no-install-project --active; fi
+
+COPY . .
+
+ENV PYTHONPATH=/app \
+    PYDANTIC_DISABLE_PLUGINS="__all__" \
+    TZ=Asia/Shanghai
+
+EXPOSE {{ server_port }}
+
+CMD ["python", "main.py"]

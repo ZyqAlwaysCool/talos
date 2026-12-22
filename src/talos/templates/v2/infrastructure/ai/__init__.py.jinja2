@@ -1,0 +1,71 @@
+"""共享 AI 基础设施导出：大模型客户端、提示词渲染、步骤追踪{% if include_rag %}、RAG 检索与文档工具{% endif %}。"""
+
+from __future__ import annotations
+
+{% if include_rag -%}
+from infrastructure.ai.docs import (
+    download_file,
+    extract_docx_text,
+    format_excel_sheets_text,
+    read_excel_sheets,
+    validate_file_url,
+)
+{% endif -%}
+from infrastructure.ai.llm import (
+    LLMClient,
+    LLMDecimal,
+    SchemaDecimal,
+    build_model_settings,
+    is_deepseek_v4_model,
+    is_qwen_model,
+    resolve_schema_decimal,
+)
+from infrastructure.ai.prompt import PromptSections, load_prompt, render_prompt, render_template
+{%- if include_rag %}
+from infrastructure.ai.rag import (
+    KBHit,
+    RAGClient,
+    RAGMultiClient,
+    RAGSearchError,
+    deduplicate_hits,
+    merge_rank_hits,
+)
+{%- endif %}
+from infrastructure.ai.trace import NodeSpan, StepTracer
+
+__all__ = [
+{%- if include_rag %}
+    "KBHit",
+{%- endif %}
+    "LLMClient",
+    "LLMDecimal",
+    "NodeSpan",
+    "PromptSections",
+{%- if include_rag %}
+    "RAGClient",
+    "RAGMultiClient",
+    "RAGSearchError",
+{%- endif %}
+    "SchemaDecimal",
+    "StepTracer",
+    "build_model_settings",
+{%- if include_rag %}
+    "deduplicate_hits",
+    "download_file",
+    "extract_docx_text",
+    "format_excel_sheets_text",
+{%- endif %}
+    "is_deepseek_v4_model",
+    "is_qwen_model",
+    "load_prompt",
+{%- if include_rag %}
+    "merge_rank_hits",
+    "read_excel_sheets",
+{%- endif %}
+    "render_prompt",
+    "render_template",
+    "resolve_schema_decimal",
+{%- if include_rag %}
+    "validate_file_url",
+{%- endif %}
+]

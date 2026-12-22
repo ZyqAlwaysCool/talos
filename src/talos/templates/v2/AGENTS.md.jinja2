@@ -1,0 +1,56 @@
+# Development Guide
+
+See `README.md` for project overview, local startup, Docker offline packaging, and registered task types. This document is the repository map and engineering contract for incremental development in `{{ project_name }}`.
+
+## Conversational Style & Language
+
+- Always communicate with the user in **Chinese** (dialogues, design discussions, reviews, and summaries).
+- Write all production code comments (docstrings and inline comments) in **Chinese**. Keep comments focused on intent, invariants, or non-obvious reasons rather than restating syntax.
+- Keep all code identifiers, types, file names, log messages, and Git commit messages in **English**.
+- Never guess or speculate without checking source code, configs, or command output first.
+
+## Project Map
+
+Entry points:
+- `main.py`: FastAPI HTTP/SSE server (`api/app.py`).
+- `worker_main.py`: Procrastinate background worker consuming logical queues (`WORKER_QUEUES`).
+
+Layered layout and dependency direction (`api -> application -> domain <- infrastructure`, `agent -> domain & infrastructure/ai`):
+- `api/`: HTTP/SSE routers (`api/routers/`), request trace middleware (`middleware.py`), DI (`deps.py`), and unified response schemas (`schemas.py`). Delegates all business logic to `application/`.
+- `application/`: Task orchestration (`task_service.py`, `task_runner.py`), thinking aggregation & SSE streaming (`thinking_service.py`),{% if include_auth %} auth (`auth_service.py`),{% endif %} and agent registry (`registry.py`).
+- `domain/`: Pure domain models (`models.py`), error codes (`errors.py`), and port protocols (`ports.py`). Must have **zero imports** from `api`, `application`, `infrastructure`, or `agent`.
+- `infrastructure/`: Settings & startup validation (`config.py`), concurrency primitives (`concurrency.py`), logging (`logging.py`), runtime bootstrap (`runtime.py`), PostgreSQL repos (`database/`), Procrastinate queue (`queue/`), `LISTEN/NOTIFY` fan-out (`streaming/`), local file storage (`storage/`){% if include_ai %}, and shared AI base (`infrastructure/ai/`){% endif %}. Must never import `api`, `application`, or `agent`.
+- `agent/`: Isolated business domains (starting with `text_processor`), registered in `agent/__init__.py:register_all_agents`. Follow the uniform per-domain layout (`__init__.py`, `schemas.py`, `graph.py`, plus focused domain modules); cross-domain imports are forbidden unless explicitly allowlisted in architecture gates.
+{%- if include_ai %}
+- `prompts/`: Prompt templates grouped by domain.
+{%- endif %}
+- `migrations/`: Alembic schema migrations (`alembic.ini`).
+- `scripts/`: Non-Docker lifecycle (`start.sh`, `stop.sh`) and dual-platform offline packaging (`build.sh`).
+- `tests/`: Automated architecture gates and unit/integration suites (`contract/`, `unit/`).
+
+## Architecture & Code Quality
+
+- Keep the platform centered on PostgreSQL 16 (state, Procrastinate transactional queue, `LISTEN/NOTIFY` events) with the minimal 3-container topology (`postgres`, `{{ project_kebab }}-api`, `{{ project_kebab }}-worker`, plus one-shot `migrate`).
+- Use `infrastructure/concurrency.py` (`run_bounded` for bounded async concurrency, `run_blocking` for blocking I/O or CPU work) across `api/`, `application/`, `domain/`, and `agent/`.
+- Prefer **deep modules** (minimal public surface hiding complex internals) over shallow pass-through wrappers. Keep call paths and context passing explicit; reserve `ContextVar` strictly for cross-cutting metadata (`trace_id`/`task_id`).
+- Keep a **constrained solution space**: strictly follow the fixed layered dependency direction enforced by `tests/contract/test_architecture_gates.py`, and match sibling domain topology (`__init__.py` + `schemas.py` + `graph.py`) instead of inventing ad-hoc layouts.
+- **Strong typing & parse at the boundary**: avoid `Any` and untyped `dict[str, Any]` bags inside internal flows. Parse HTTP inputs, persisted task metadata (`*TaskMetadata`), and external payloads once at the boundary into Pydantic models, and preserve exact `Graph[State, Deps, Input, Output]` signatures.
+- Keep deterministic logic (math, dates, parsing, rules, statistics) in deterministic Python code and reserve LLM calls for semantic understanding and generation.
+- Target Python 3.10 compatibility (`requires-python = ">=3.10"`).
+- Maintain end-to-end observability via `trace_id` and `task_id` across API, queue, worker, and external I/O. Never log credentials, tokens, or sensitive URL query strings.
+
+## Verification & Commands
+
+```bash
+# 1. Lint & static type check (must report 0 errors)
+uv run ruff check .
+uv run pyright
+
+# 2. Architecture gates & offline unit tests (no PostgreSQL required)
+uv run pytest tests/contract/test_architecture_gates.py tests/unit -q
+```
+
+## Dependencies & Dual-Platform Compatibility
+
+- Production dependencies must install from prebuilt wheels on both `linux/amd64` and `linux/arm64` (Python 3.10). Do not introduce `apt-get`, `gcc`, or native build toolchains into `Dockerfile` / `Dockerfile.arm64`.
+- Keep `Dockerfile` / `Dockerfile.arm64` and `docker-compose.yml` / `docker-compose.arm64.yml` symmetric (only base image / `platform` / `dockerfile` fields may differ).

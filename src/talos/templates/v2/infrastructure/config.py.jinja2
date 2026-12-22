@@ -1,0 +1,312 @@
+"""应用配置中心：按 .env、.env.local 与环境变量顺序加载并校验配置。"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from collections.abc import Sequence
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+
+from pydantic import BaseModel, Field, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_QUEUE_NAME_PATTERN = re.compile(r"^[a-z0-9_-]+$")
+# 业务域接入知识库检索后，可在此登记模块名以便启动期预校验 KB_{MODULE}_* 配置
+_KNOWN_KB_MODULES: tuple[str, ...] = ()
+
+
+class KBModuleSettings(BaseModel):
+    """单个业务域的强类型知识库检索配置快照。"""
+
+    module: str
+    search_params: dict[str, Any] = Field(default_factory=dict)
+    max_context_chars: int = Field(default=8000, ge=1)
+    rule_evidence_chars: int = Field(default=800, ge=1)
+    min_score: float = Field(default=0.6, ge=0.0, le=1.0)
+    biz_unique_id: str = ""
+
+
+class QueueWorkerSpec(BaseModel):
+    name: str = Field(pattern=r"^[a-z0-9_-]+$")
+    concurrency: int = Field(ge=1)
+
+
+class AppSettings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=(".env", ".env.local"),
+        env_file_encoding="utf-8",
+        case_sensitive=False,
+        extra="ignore",
+    )
+
+    # 数据库（PostgreSQL 16）
+    database_url: str = ""  # 完整连接串，非空时优先使用；留空则由下方 PG_* 拼装
+    pg_host: str = "127.0.0.1"  # PG 主机地址
+    pg_port: int = 5432  # PG 端口
+    pg_user: str = "{{ pg_user }}"  # PG 用户名
+    pg_password: str = "{{ pg_password }}"  # PG 密码
+    pg_db: str = "{{ pg_db_name }}"  # PG 数据库名
+    pg_pool_min_size: int = Field(default=2, ge=0)  # 连接池最小连接数
+    pg_pool_max_size: int = Field(default=20, ge=1)  # 连接池最大连接数
+
+    # 服务与日志
+    server_host: str = "0.0.0.0"  # API 监听地址
+    server_port: int = {{ server_port }}  # API 监听端口
+    log_level: str = "INFO"  # 日志级别（DEBUG/INFO/WARNING/ERROR）
+    log_dir: str = "logs"  # 日志文件输出目录
+    log_console_enabled: bool = True  # 是否同时输出日志到 stderr（start.sh 后台启动默认关闭）
+
+    # 接口鉴权
+    auth_enabled: bool = {{ "True" if auth_enabled else "False" }}  # 是否启用接口 Token 鉴权
+    auth_secret_key: str = ""  # 鉴权签名密钥（启用鉴权时必填）
+    auth_token_expire_hours: int = 24  # Token 有效时长（小时）
+
+    # Worker 与任务队列
+    worker_queues: str = "{{ worker_queues }}"  # 监听队列及并发度，格式 name:concurrency,...
+    worker_job_timeout: int = Field(default=3600, ge=1)  # 单任务执行超时秒数
+    worker_max_attempts: int = Field(default=3, ge=1)  # 任务失败最大重试次数
+    worker_retry_base_seconds: int = Field(default=5, ge=0)  # 失败重试退避基础秒数
+    worker_stalled_seconds: int = Field(default=120, ge=0)  # 心跳失联判定为卡死的超时秒数
+    data_retention_days: int = Field(default=30, ge=0)  # 过程数据保留天数（0 表示不自动清理）
+
+    # 思维链（流式 delta 微批写入 PG 并通过 LISTEN/NOTIFY 推送给 SSE）
+    thinking_stream_enabled: bool = {{ "True" if thinking_stream_enabled else "False" }}  # 是否开启节点思考过程流式推送
+    thinking_channel_prefix: str = "agents:thinking"  # 思维链通道前缀
+    # delta 合并刷盘最大等待时间（毫秒，0 表示不缓冲立即刷盘）
+    thinking_batch_interval_ms: int = Field(default=150, ge=0)
+    # delta 合并刷盘字符数阈值（单节点累计达到即立即刷盘）
+    thinking_batch_max_chars: int = Field(default=128, ge=1)
+
+    # 本地文件存储
+    local_storage_dir: str = "data/uploads"  # 上传与临时文件存储目录
+    max_upload_size_mb: int = Field(default=100, ge=0)  # 单文件上传大小上限（MB，0=不限制）
+
+    # 大模型调用配置（支持通过 {BIZ}_LLM_MODEL 按业务域覆盖默认模型）
+    llm_provider: str = "{{ llm_provider }}"  # 模型协议提供方标识（默认 OpenAI 兼容协议）
+    llm_base_url: str = ""  # 模型 API 基础地址
+    llm_api_key: str = ""  # 模型 API 密钥
+    llm_model: str = "{{ default_llm_model }}"  # 全局默认模型名称
+    llm_temperature: float = Field(default=0.2, ge=0.0, le=2.0)  # 采样温度
+    llm_max_tokens: int = Field(default=4096, ge=1)  # 单次生成最大输出 token 数
+    llm_timeout: int = Field(default=120, ge=1)  # 单次模型请求超时秒数
+    llm_output_retries: int = Field(default=1, ge=0, le=20)  # 结构化输出校验失败重试次数
+    llm_extra_body: dict[str, Any] | None = None  # 透传给模型的额外 JSON 请求体参数
+    llm_decimal_vllm_safe: bool = False  # vLLM 场景启用兼容 Grammar 的金额字段 schema
+
+    # 外部 RAG 知识库配置（按业务域通过 KB_{MODULE}_* 动态环境变量细化）
+    kb_base_url: str = ""  # 知识库检索服务基础地址
+    kb_api_key: str = ""  # 知识库检索 API 密钥
+    kb_search_path: str = "/api/v1/retrieve"  # 单库检索接口路径
+    kb_multi_search_path: str = "/api/v1/retrieve/multi"  # 跨库联合检索接口路径
+    kb_search_concurrency: int = Field(default=5, ge=1, le=100)  # 多库并发检索上限
+    kb_timeout_seconds: float = Field(default=30.0, gt=0)  # 单次知识库检索超时秒数
+
+    @field_validator("llm_extra_body", mode="before")
+    @classmethod
+    def _parse_llm_extra_body(cls, value: Any) -> dict[str, Any] | None:
+        """兼容以 JSON 字符串形式传入的 LLM_EXTRA_BODY 环境变量。"""
+        if value is None or value == "":
+            return None
+        if isinstance(value, dict):
+            return value
+        if isinstance(value, str):
+            parsed = json.loads(value)
+            if not isinstance(parsed, dict):
+                raise ValueError("LLM_EXTRA_BODY must be a JSON object")  # noqa: TRY004 - Pydantic 校验器需抛 ValueError
+            return parsed
+        raise ValueError("LLM_EXTRA_BODY must be a dict or JSON object string")
+
+    def resolve_llm_model(self, biz_name: str | None = None) -> str:
+        """按业务域环境变量 {BIZ}_LLM_MODEL 解析模型名，缺省回退全局模型。"""
+        if not biz_name or not biz_name.strip():
+            return self.llm_model
+        env_key = f"{biz_name.strip().upper().replace('-', '_')}_LLM_MODEL"
+        return _get_env_value(env_key) or self.llm_model
+
+    @property
+    def resolved_database_url(self) -> str:
+        """DATABASE_URL 非空时优先使用，否则由 PG_* 字段拼装连接串。"""
+        explicit = self.database_url.strip()
+        if explicit:
+            return explicit
+        user = quote(self.pg_user, safe="")
+        password = quote(self.pg_password, safe="")
+        return f"postgresql://{user}:{password}@{self.pg_host}:{self.pg_port}/{self.pg_db}"
+
+    def parse_worker_queues(self) -> list[QueueWorkerSpec]:
+        """解析 `name:concurrency,...` 队列配置并校验名称、重复项与并发度。"""
+        raw = self.worker_queues.strip()
+        if not raw:
+            raise ValueError("WORKER_QUEUES must not be empty")
+
+        specs: list[QueueWorkerSpec] = []
+        seen_names: set[str] = set()
+        for entry in raw.split(","):
+            item = entry.strip()
+            if not item:
+                raise ValueError("WORKER_QUEUES contains an empty queue entry")
+            parts = item.split(":")
+            if len(parts) != 2:
+                raise ValueError(
+                    f"invalid queue specification {item!r}, expected 'name:concurrency'"
+                )
+            name, concurrency_text = (part.strip() for part in parts)
+            if not _QUEUE_NAME_PATTERN.fullmatch(name):
+                raise ValueError(f"invalid queue name {name!r}")
+            if name in seen_names:
+                raise ValueError(f"duplicate queue name {name!r}")
+            try:
+                concurrency = int(concurrency_text)
+            except ValueError as exc:
+                raise ValueError(
+                    f"invalid concurrency for queue {name!r}: {concurrency_text!r}"
+                ) from exc
+            if concurrency < 1:
+                raise ValueError(f"concurrency for queue {name!r} must be >= 1")
+            seen_names.add(name)
+            specs.append(QueueWorkerSpec(name=name, concurrency=concurrency))
+        return specs
+
+    def validate_runtime_configs(
+        self, kb_modules: Sequence[str] = _KNOWN_KB_MODULES
+    ) -> dict[str, KBModuleSettings]:
+        """在服务启动边界预校验队列配置与动态 KB_* 环境变量，配置错误提前失败。"""
+        self.parse_worker_queues()
+        return validate_kb_configs(kb_modules)
+
+
+def _parse_dotenv_file(path: Path) -> dict[str, str]:
+    """解析单个 .env 文件的 KEY=VALUE 行（兼容未加引号的 JSON 值）。"""
+    if not path.is_file():
+        return {}
+    result: dict[str, str] = {}
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if key.startswith("export "):
+            key = key[7:].strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        if key:
+            result[key] = value
+    return result
+
+
+def _get_env_value(name: str) -> str:
+    """按进程环境变量 > .env.local > .env 优先级读取动态配置项。"""
+    direct = os.getenv(name)
+    if direct is not None:
+        return direct.strip()
+    for filename in (".env.local", ".env"):
+        values = _parse_dotenv_file(Path(filename))
+        if name in values:
+            return values[name].strip()
+    return ""
+
+
+def _load_env_json_dict(name: str) -> dict[str, Any]:
+    """读取环境变量或 .env 文件中的 JSON 对象，缺失时返回空字典。"""
+    raw = _get_env_value(name)
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{name} must be valid JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise TypeError(f"{name} must be a JSON object")
+    return parsed
+
+
+def _validate_kb_search_params_shape(env_name: str, params: dict[str, Any]) -> None:
+    """校验检索参数中 collections / targets 的基础结构合法性。"""
+    if "collections" in params and not isinstance(params["collections"], list):
+        raise ValueError(f"{env_name}.collections must be a JSON array")
+    if "targets" in params:
+        targets = params["targets"]
+        if not isinstance(targets, list):
+            raise ValueError(f"{env_name}.targets must be a JSON array")
+        for idx, item in enumerate(targets):
+            if not isinstance(item, dict) or not str(item.get("collection") or "").strip():
+                raise ValueError(
+                    f"{env_name}.targets[{idx}] must be an object with non-empty 'collection'"
+                )
+
+
+def validate_kb_configs(
+    modules: Sequence[str] = _KNOWN_KB_MODULES,
+) -> dict[str, KBModuleSettings]:
+    """启动期强类型预解析全局及各业务域动态 KB_* 配置，非法 JSON 或越界数值立即报错。"""
+    default_params = _load_env_json_dict("KB_DEFAULT_SEARCH_PARAMS")
+    _validate_kb_search_params_shape("KB_DEFAULT_SEARCH_PARAMS", default_params)
+
+    resolved: dict[str, KBModuleSettings] = {}
+    for module in modules:
+        upper = module.upper()
+        module_params = _load_env_json_dict(f"KB_{upper}_SEARCH_PARAMS")
+        _validate_kb_search_params_shape(f"KB_{upper}_SEARCH_PARAMS", module_params)
+        merged = {**default_params, **module_params}
+        try:
+            max_chars = get_kb_max_context_chars(module)
+            evidence_chars = get_kb_rule_evidence_chars(module)
+            min_score = get_kb_rule_evidence_min_score(module)
+        except ValueError as exc:
+            raise ValueError(f"invalid numeric KB_{upper}_* setting: {exc}") from exc
+        resolved[module] = KBModuleSettings(
+            module=module,
+            search_params=merged,
+            max_context_chars=max_chars,
+            rule_evidence_chars=evidence_chars,
+            min_score=min_score,
+            biz_unique_id=get_kb_biz_unique_id(module),
+        )
+    return resolved
+
+
+def get_kb_search_params(module: str) -> dict[str, Any]:
+    """合并 KB_DEFAULT_SEARCH_PARAMS 与 KB_{MODULE}_SEARCH_PARAMS。"""
+    merged = _load_env_json_dict("KB_DEFAULT_SEARCH_PARAMS")
+    merged.update(_load_env_json_dict(f"KB_{module.upper()}_SEARCH_PARAMS"))
+    return merged
+
+
+def get_kb_max_context_chars(module: str, default: int = 8000) -> int:
+    """获取单审查维度拼接知识片段的最大字符数。"""
+    raw = _get_env_value(f"KB_{module.upper()}_MAX_CONTEXT_CHARS")
+    return int(raw) if raw else default
+
+
+def get_kb_rule_evidence_chars(module: str, default: int = 800) -> int:
+    """获取单条规则注入提示词的依据原文最大字符数。"""
+    raw = _get_env_value(f"KB_{module.upper()}_RULE_EVIDENCE_CHARS")
+    return int(raw) if raw else default
+
+
+def get_kb_rule_evidence_min_score(module: str, default: float = 0.6) -> float:
+    """获取单条证据的最低相关性得分阈值。"""
+    raw = _get_env_value(f"KB_{module.upper()}_MIN_SCORE")
+    return float(raw) if raw else default
+
+
+def get_kb_biz_unique_id(module: str) -> str:
+    """获取检索请求的业务标识 biz_unique_id。"""
+    return _get_env_value(f"KB_{module.upper()}_BIZ_UNIQUE_ID")
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> AppSettings:
+    """获取全局缓存配置实例。"""
+    return AppSettings()
+
+
+def clear_settings_cache() -> None:
+    """清理配置缓存，主要用于单元测试隔离。"""
+    get_settings.cache_clear()

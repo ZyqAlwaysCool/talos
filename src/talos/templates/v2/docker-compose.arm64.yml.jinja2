@@ -1,0 +1,87 @@
+services:
+  postgres:
+    image: ${PG_IMAGE:-postgres:16-alpine}
+    platform: linux/arm64
+    container_name: {{ project_kebab }}-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${PG_USER:-{{ pg_user }}}
+      POSTGRES_PASSWORD: ${PG_PASSWORD:-{{ pg_password }}}
+      POSTGRES_DB: ${PG_DB:-{{ pg_db_name }}}
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - ./deploy_docker/pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${PG_USER:-{{ pg_user }}} -d ${PG_DB:-{{ pg_db_name }}}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  migrate:
+    image: ${APP_IMAGE:-{{ project_kebab }}:arm64}
+    build:
+      context: .
+      dockerfile: Dockerfile.arm64
+    platform: linux/arm64
+    container_name: {{ project_kebab }}-migrate
+    restart: "no"
+    command: ["alembic", "upgrade", "head"]
+    env_file: .env.docker
+    environment:
+      PG_HOST: postgres
+      TZ: ${TZ:-Asia/Shanghai}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  {{ project_kebab }}-api:
+    image: ${APP_IMAGE:-{{ project_kebab }}:arm64}
+    build:
+      context: .
+      dockerfile: Dockerfile.arm64
+    platform: linux/arm64
+    container_name: {{ project_kebab }}-api
+    restart: unless-stopped
+    command: ["python", "main.py"]
+    env_file: .env.docker
+    environment:
+      PG_HOST: postgres
+      TZ: ${TZ:-Asia/Shanghai}
+    ports:
+      - "${API_PORT:-{{ server_port }}}:{{ server_port }}"
+    volumes:
+      - ./deploy_docker/logs:/app/logs
+      - ./deploy_docker/data:/app/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys, urllib.request; r = urllib.request.urlopen('http://127.0.0.1:{{ server_port }}/health', timeout=3); sys.exit(0 if r.status == 200 else 1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  {{ project_kebab }}-worker:
+    image: ${APP_IMAGE:-{{ project_kebab }}:arm64}
+    build:
+      context: .
+      dockerfile: Dockerfile.arm64
+    platform: linux/arm64
+    container_name: {{ project_kebab }}-worker
+    restart: unless-stopped
+    command: ["python", "worker_main.py"]
+    env_file: .env.docker
+    environment:
+      PG_HOST: postgres
+      TZ: ${TZ:-Asia/Shanghai}
+      WORKER_QUEUES: ${WORKER_QUEUES:-{{ worker_queues }}}
+    volumes:
+      - ./deploy_docker/logs:/app/logs
+      - ./deploy_docker/data:/app/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully

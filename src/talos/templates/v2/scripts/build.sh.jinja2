@@ -1,0 +1,462 @@
+#!/usr/bin/env bash
+# 多平台离线镜像打包脚本：构建 amd64/arm64 镜像、拉起临时容器自测 /health 与 Worker，通过后导出离线 tar 包。
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+PLATFORM=""
+IMAGE_NAME="{{ project_kebab }}"
+IMAGE_TAG=""
+PG_IMAGE="postgres:16-alpine"
+INCLUDE_PG=true
+OUTPUT_DIR="${PROJECT_ROOT}/dist"
+USE_GZIP=false
+NO_CACHE=false
+RUN_SMOKE=true
+SMOKE_TIMEOUT=45
+
+# 记录当前自测创建的临时资源，确保异常中断时也能完整清理
+ACTIVE_SMOKE_CONTAINERS=()
+ACTIVE_SMOKE_NETWORK=""
+
+cleanup_smoke_resources() {
+  if [[ ${#ACTIVE_SMOKE_CONTAINERS[@]} -gt 0 ]]; then
+    docker rm -f "${ACTIVE_SMOKE_CONTAINERS[@]}" >/dev/null 2>&1 || true
+    ACTIVE_SMOKE_CONTAINERS=()
+  fi
+  if [[ -n "${ACTIVE_SMOKE_NETWORK}" ]]; then
+    docker network rm "${ACTIVE_SMOKE_NETWORK}" >/dev/null 2>&1 || true
+    ACTIVE_SMOKE_NETWORK=""
+  fi
+}
+
+trap cleanup_smoke_resources EXIT INT TERM
+
+usage() {
+  cat <<'EOF'
+用法: ./scripts/build.sh --platform <amd64|arm64|all> [选项]
+
+在本地构建目标平台的 Docker 镜像，默认拉起临时容器完成迁移、API /health 与 Worker 自测，
+确认无报错后自动清理临时容器并导出离线 tar 包。
+
+必填参数:
+  -p, --platform <amd64|arm64|all>   目标架构平台（必填，支持单平台或同时打双平台包）
+
+可选参数:
+  -i, --image <name>                 应用镜像名称（默认: {{ project_kebab }}）
+  -t, --tag <tag>                    应用镜像标签（单平台默认 amd64->latest / arm64->arm64；
+                                     传 all 且指定 --tag v1.0.0 时自动拆为 v1.0.0-amd64 / v1.0.0-arm64）
+      --pg-image <image>             PostgreSQL 镜像（默认: postgres:16-alpine）
+      --include-pg                   离线包中一并打包对应平台的 PostgreSQL 镜像（默认开启）
+      --no-pg                        仅打包应用镜像，不打包 PostgreSQL（适合增量更新）
+  -o, --output-dir <dir>             离线包输出目录（默认: ./dist）
+      --gzip                         使用 gzip 压缩输出 .tar.gz（默认输出 .tar）
+      --no-cache                     构建镜像时禁用 Docker 缓存
+      --skip-smoke                   跳过构建后的临时容器自测
+      --smoke-timeout <sec>          自测等待 /health 就绪超时秒数（默认: 45）
+  -h, --help                         显示帮助信息
+
+示例:
+  # 打包 amd64 全量离线包（含 postgres:16-alpine，默认执行容器自测）
+  ./scripts/build.sh --platform amd64 --tag v1.0.0
+
+  # 在 amd64 开发机交叉打包 arm64 应用增量包（含自测，不重复打 postgres）
+  ./scripts/build.sh --platform arm64 --tag v1.0.0-arm64 --no-pg
+
+  # 一次打包 amd64 与 arm64 两份离线包并压缩
+  ./scripts/build.sh --platform all --tag v1.0.0 --gzip
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -p|--platform)
+      [[ $# -ge 2 ]] || { echo "[ERROR] --platform 需要指定 amd64|arm64|all" >&2; exit 2; }
+      PLATFORM="$2"
+      shift 2
+      ;;
+    -i|--image)
+      [[ $# -ge 2 ]] || { echo "[ERROR] --image 需要指定镜像名" >&2; exit 2; }
+      IMAGE_NAME="$2"
+      shift 2
+      ;;
+    -t|--tag)
+      [[ $# -ge 2 ]] || { echo "[ERROR] --tag 需要指定镜像标签" >&2; exit 2; }
+      IMAGE_TAG="$2"
+      shift 2
+      ;;
+    --pg-image)
+      [[ $# -ge 2 ]] || { echo "[ERROR] --pg-image 需要指定 PostgreSQL 镜像" >&2; exit 2; }
+      PG_IMAGE="$2"
+      shift 2
+      ;;
+    --include-pg)
+      INCLUDE_PG=true
+      shift
+      ;;
+    --no-pg)
+      INCLUDE_PG=false
+      shift
+      ;;
+    -o|--output-dir)
+      [[ $# -ge 2 ]] || { echo "[ERROR] --output-dir 需要指定目录" >&2; exit 2; }
+      OUTPUT_DIR="$2"
+      shift 2
+      ;;
+    --gzip)
+      USE_GZIP=true
+      shift
+      ;;
+    --no-cache)
+      NO_CACHE=true
+      shift
+      ;;
+    --skip-smoke)
+      RUN_SMOKE=false
+      shift
+      ;;
+    --smoke-timeout)
+      [[ $# -ge 2 ]] || { echo "[ERROR] --smoke-timeout 需要指定秒数" >&2; exit 2; }
+      SMOKE_TIMEOUT="$2"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "[ERROR] 未知参数: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [[ -z "${PLATFORM}" ]]; then
+  echo "[ERROR] 必须通过 --platform 显式指定目标平台 (amd64|arm64|all)" >&2
+  usage >&2
+  exit 2
+fi
+
+case "${PLATFORM}" in
+  amd64|arm64|all) ;;
+  *)
+    echo "[ERROR] 不支持的平台参数: ${PLATFORM}，仅允许 amd64、arm64 或 all" >&2
+    exit 2
+    ;;
+esac
+
+if ! command -v docker >/dev/null 2>&1; then
+  echo "[ERROR] 未检测到 docker 命令，请先安装并启动 Docker" >&2
+  exit 1
+fi
+
+HOST_RAW_ARCH="$(uname -m)"
+case "${HOST_RAW_ARCH}" in
+  x86_64|amd64) HOST_ARCH="amd64" ;;
+  aarch64|arm64) HOST_ARCH="arm64" ;;
+  *) HOST_ARCH="${HOST_RAW_ARCH}" ;;
+esac
+
+cd "${PROJECT_ROOT}"
+mkdir -p "${OUTPUT_DIR}"
+
+resolve_tag_for_arch() {
+  local arch="$1"
+  if [[ -z "${IMAGE_TAG}" ]]; then
+    if [[ "${arch}" == "arm64" ]]; then
+      echo "arm64"
+    else
+      echo "latest"
+    fi
+    return
+  fi
+  if [[ "${PLATFORM}" == "all" ]]; then
+    echo "${IMAGE_TAG}-${arch}"
+  else
+    echo "${IMAGE_TAG}"
+  fi
+}
+
+dump_smoke_logs() {
+  local api_name="$1"
+  local worker_name="$2"
+  echo "" >&2
+  echo "-------------------- [SMOKE API LOGS] --------------------" >&2
+  docker logs "${api_name}" >&2 || true
+  echo "------------------- [SMOKE WORKER LOGS] ------------------" >&2
+  docker logs "${worker_name}" >&2 || true
+  echo "----------------------------------------------------------" >&2
+}
+
+smoke_test_image() {
+  local app_image="$1"
+  local arch="$2"
+  local target_platform="linux/${arch}"
+  local suffix="${arch}-$$"
+  local smoke_net="{{ project_kebab }}-smoke-net-${suffix}"
+  local smoke_pg="{{ project_kebab }}-smoke-pg-${suffix}"
+  local smoke_api="{{ project_kebab }}-smoke-api-${suffix}"
+  local smoke_worker="{{ project_kebab }}-smoke-worker-${suffix}"
+
+  echo "[INFO] 开始临时容器自测: ${app_image} (${target_platform})"
+
+  docker network create "${smoke_net}" >/dev/null
+  ACTIVE_SMOKE_NETWORK="${smoke_net}"
+
+  docker run -d \
+    --name "${smoke_pg}" \
+    --network "${smoke_net}" \
+    -e POSTGRES_USER=smoke \
+    -e POSTGRES_PASSWORD=smoke_secret \
+    -e POSTGRES_DB=smoke_db \
+    "${PG_IMAGE}" >/dev/null
+  ACTIVE_SMOKE_CONTAINERS+=("${smoke_pg}")
+
+  local pg_ready=false
+  for _ in $(seq 1 30); do
+    if docker exec "${smoke_pg}" pg_isready -U smoke -d smoke_db >/dev/null 2>&1; then
+      pg_ready=true
+      break
+    fi
+    sleep 0.5
+  done
+  if [[ "${pg_ready}" != true ]]; then
+    echo "[ERROR] 临时 PostgreSQL 容器启动超时" >&2
+    docker logs "${smoke_pg}" >&2 || true
+    cleanup_smoke_resources
+    return 1
+  fi
+
+  echo "[INFO] 自测 1/3: 执行数据库迁移 (alembic upgrade head)..."
+  local migrate_output
+  if ! migrate_output="$(
+    docker run --rm \
+      --platform "${target_platform}" \
+      --network "${smoke_net}" \
+      -e PG_HOST="${smoke_pg}" \
+      -e PG_PORT=5432 \
+      -e PG_USER=smoke \
+      -e PG_PASSWORD=smoke_secret \
+      -e PG_DB=smoke_db \
+      "${app_image}" \
+      alembic upgrade head 2>&1
+  )"; then
+    echo "[ERROR] 临时容器执行 alembic upgrade head 失败：" >&2
+    echo "${migrate_output}" >&2
+    cleanup_smoke_resources
+    return 1
+  fi
+
+  echo "[INFO] 自测 2/3: 启动临时 API 与 Worker 容器..."
+  docker run -d \
+    --name "${smoke_api}" \
+    --platform "${target_platform}" \
+    --network "${smoke_net}" \
+    -p 127.0.0.1::{{ server_port }} \
+    -e PG_HOST="${smoke_pg}" \
+    -e PG_PORT=5432 \
+    -e PG_USER=smoke \
+    -e PG_PASSWORD=smoke_secret \
+    -e PG_DB=smoke_db \
+    -e LOG_CONSOLE_ENABLED=true \
+    "${app_image}" \
+    python main.py >/dev/null
+  ACTIVE_SMOKE_CONTAINERS+=("${smoke_api}")
+
+  docker run -d \
+    --name "${smoke_worker}" \
+    --platform "${target_platform}" \
+    --network "${smoke_net}" \
+    -e PG_HOST="${smoke_pg}" \
+    -e PG_PORT=5432 \
+    -e PG_USER=smoke \
+    -e PG_PASSWORD=smoke_secret \
+    -e PG_DB=smoke_db \
+    -e WORKER_QUEUES=interactive:2,batch:1 \
+    -e LOG_CONSOLE_ENABLED=true \
+    "${app_image}" \
+    python worker_main.py >/dev/null
+  ACTIVE_SMOKE_CONTAINERS+=("${smoke_worker}")
+
+  local host_port
+  host_port="$(docker port "${smoke_api}" {{ server_port }}/tcp | head -n 1 | awk -F: '{print $NF}')"
+  if [[ -z "${host_port}" ]]; then
+    echo "[ERROR] 无法获取临时 API 容器映射端口" >&2
+    dump_smoke_logs "${smoke_api}" "${smoke_worker}"
+    cleanup_smoke_resources
+    return 1
+  fi
+
+  echo "[INFO] 自测 3/3: 校验 http://127.0.0.1:${host_port}/health 与 Worker 存活状态..."
+  local elapsed=0
+  local health_ok=false
+  local health_body=""
+  while (( elapsed < SMOKE_TIMEOUT )); do
+    local api_state worker_state
+    api_state="$(docker inspect -f '{% raw %}{{.State.Status}}{% endraw %}' "${smoke_api}" 2>/dev/null || echo "missing")"
+    worker_state="$(docker inspect -f '{% raw %}{{.State.Status}}{% endraw %}' "${smoke_worker}" 2>/dev/null || echo "missing")"
+    if [[ "${api_state}" != "running" ]]; then
+      echo "[ERROR] 临时 API 容器异常退出 (status=${api_state})" >&2
+      dump_smoke_logs "${smoke_api}" "${smoke_worker}"
+      cleanup_smoke_resources
+      return 1
+    fi
+    if [[ "${worker_state}" != "running" ]]; then
+      echo "[ERROR] 临时 Worker 容器异常退出 (status=${worker_state})" >&2
+      dump_smoke_logs "${smoke_api}" "${smoke_worker}"
+      cleanup_smoke_resources
+      return 1
+    fi
+    if health_body="$(curl -fsS --max-time 3 "http://127.0.0.1:${host_port}/health" 2>/dev/null)"; then
+      if [[ "${health_body}" == *'"status":"ready"'* || "${health_body}" == *'"status": "ready"'* ]]; then
+        health_ok=true
+        break
+      fi
+    fi
+    sleep 1
+    elapsed=$((elapsed + 1))
+  done
+
+  if [[ "${health_ok}" != true ]]; then
+    echo "[ERROR] 临时 API 容器在 ${SMOKE_TIMEOUT}s 内未通过 /health 就绪检查" >&2
+    dump_smoke_logs "${smoke_api}" "${smoke_worker}"
+    cleanup_smoke_resources
+    return 1
+  fi
+
+  # 额外等待 2 秒确认 Worker 稳定存活并检查日志中无未捕获异常或 ERROR
+  sleep 2
+  local worker_final_state
+  worker_final_state="$(docker inspect -f '{% raw %}{{.State.Status}}{% endraw %}' "${smoke_worker}" 2>/dev/null || echo "missing")"
+  if [[ "${worker_final_state}" != "running" ]]; then
+    echo "[ERROR] 临时 Worker 容器在健康检查后异常退出 (status=${worker_final_state})" >&2
+    dump_smoke_logs "${smoke_api}" "${smoke_worker}"
+    cleanup_smoke_resources
+    return 1
+  fi
+
+  local api_logs worker_logs
+  api_logs="$(docker logs "${smoke_api}" 2>&1 || true)"
+  worker_logs="$(docker logs "${smoke_worker}" 2>&1 || true)"
+  if echo "${api_logs}" | grep -qE "Traceback \(most recent call last\)|\| ERROR[[:space:]]+\||\| CRITICAL" || \
+     echo "${worker_logs}" | grep -qE "Traceback \(most recent call last\)|\| ERROR[[:space:]]+\||\| CRITICAL"; then
+    echo "[ERROR] 临时容器自测期间日志检测到 ERROR/Traceback：" >&2
+    dump_smoke_logs "${smoke_api}" "${smoke_worker}"
+    cleanup_smoke_resources
+    return 1
+  fi
+
+  echo "[OK] 临时容器自测通过: /health=${health_body}，Worker 运行正常且无错误日志"
+  cleanup_smoke_resources
+  echo "[OK] 临时自测容器与网络已全部清理"
+}
+
+build_and_export_arch() {
+  local arch="$1"
+  local dockerfile="Dockerfile"
+  local compose_file="docker-compose.yml"
+  if [[ "${arch}" == "arm64" ]]; then
+    dockerfile="Dockerfile.arm64"
+    compose_file="docker-compose.arm64.yml"
+  fi
+
+  local tag
+  tag="$(resolve_tag_for_arch "${arch}")"
+  local full_app_image="${IMAGE_NAME}:${tag}"
+  local target_platform="linux/${arch}"
+
+  echo "============================================================"
+  echo "[INFO] 开始构建目标平台镜像: ${full_app_image} (${target_platform}, ${dockerfile})"
+  echo "============================================================"
+
+  local build_args=(-f "${dockerfile}" -t "${full_app_image}" --platform "${target_platform}")
+  if [[ "${NO_CACHE}" == true ]]; then
+    build_args+=(--no-cache)
+  fi
+
+  if [[ "${arch}" != "${HOST_ARCH}" ]]; then
+    if ! docker buildx version >/dev/null 2>&1; then
+      echo "[ERROR] 跨平台构建 (${HOST_ARCH} -> ${arch}) 需要 docker buildx，请先启用 buildx 与 binfmt/qemu" >&2
+      exit 1
+    fi
+    docker buildx build "${build_args[@]}" --load "${PROJECT_ROOT}"
+  elif docker buildx version >/dev/null 2>&1; then
+    docker buildx build "${build_args[@]}" --load "${PROJECT_ROOT}"
+  else
+    docker build "${build_args[@]}" "${PROJECT_ROOT}"
+  fi
+
+  local actual_arch
+  actual_arch="$(docker image inspect -f '{% raw %}{{.Architecture}}{% endraw %}' "${full_app_image}")"
+  if [[ "${actual_arch}" != "${arch}" ]]; then
+    echo "[ERROR] 镜像架构校验失败: 期望 ${arch}，实际 ${actual_arch}" >&2
+    exit 1
+  fi
+
+  if [[ "${RUN_SMOKE}" == true ]]; then
+    smoke_test_image "${full_app_image}" "${arch}"
+  fi
+
+  local save_images=("${full_app_image}")
+  if [[ "${INCLUDE_PG}" == true ]]; then
+    echo "[INFO] 正在拉取目标平台 PostgreSQL 镜像: ${PG_IMAGE} (${target_platform})"
+    docker pull --platform "${target_platform}" "${PG_IMAGE}"
+    local pg_arch
+    pg_arch="$(docker image inspect -f '{% raw %}{{.Architecture}}{% endraw %}' "${PG_IMAGE}")"
+    if [[ "${pg_arch}" != "${arch}" ]]; then
+      echo "[ERROR] PostgreSQL 镜像架构不匹配: 期望 ${arch}，实际 ${pg_arch}" >&2
+      exit 1
+    fi
+    save_images+=("${PG_IMAGE}")
+  fi
+
+  local safe_tag="${tag//\//_}"
+  local suffix="images"
+  if [[ "${INCLUDE_PG}" == false ]]; then
+    suffix="app-only"
+  fi
+  local archive_base="${OUTPUT_DIR}/${IMAGE_NAME}-${safe_tag}-${arch}-${suffix}"
+  local archive_path
+
+  if [[ "${USE_GZIP}" == true ]]; then
+    archive_path="${archive_base}.tar.gz"
+    echo "[INFO] 正在导出并压缩离线镜像包: ${archive_path}"
+    docker save "${save_images[@]}" | gzip -c > "${archive_path}"
+  else
+    archive_path="${archive_base}.tar"
+    echo "[INFO] 正在导出离线镜像包: ${archive_path}"
+    docker save -o "${archive_path}" "${save_images[@]}"
+  fi
+
+  chmod 644 "${archive_path}"
+
+  local size_human
+  size_human="$(du -h "${archive_path}" | cut -f1)"
+  echo ""
+  echo "[OK] 离线包构建完成: ${archive_path} (${size_human})"
+  echo "[OK] 包含镜像: ${save_images[*]}"
+  echo ""
+  echo "目标机 (${arch}) 部署步骤:"
+  if [[ "${USE_GZIP}" == true ]]; then
+    echo "  1. 加载镜像: gunzip -c $(basename "${archive_path}") | docker load"
+  else
+    echo "  1. 加载镜像: docker load -i $(basename "${archive_path}")"
+  fi
+  echo "  2. 配置 .env.docker（确保包含以下镜像配置）:"
+  echo "       APP_IMAGE=${full_app_image}"
+  if [[ "${INCLUDE_PG}" == true ]]; then
+    echo "       PG_IMAGE=${PG_IMAGE}"
+  fi
+  echo "  3. 启动服务: docker compose --env-file .env.docker -f ${compose_file} up -d --no-build"
+  echo ""
+}
+
+if [[ "${PLATFORM}" == "all" ]]; then
+  build_and_export_arch "amd64"
+  build_and_export_arch "arm64"
+else
+  build_and_export_arch "${PLATFORM}"
+fi
