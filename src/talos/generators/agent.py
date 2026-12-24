@@ -19,19 +19,29 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class {agent_pascal}TaskMetadata(BaseModel):
-    """创建边界校验后的 {agent_snake} 任务元数据。"""
+    """创建边界校验后的 {agent_snake} 任务元数据（同时作为上游能力发现的 input_schema）。"""
 
-    text: str = Field(..., min_length=1, description="待处理输入内容")
-    options: dict[str, Any] = Field(default_factory=dict, description="可选业务参数")
-    enable_thinking_stream: bool = Field(default=True, description="是否开启思维链流式推送")
+    text: str = Field(..., min_length=1, description="待处理的输入内容，不能为空白字符")
+    options: dict[str, Any] = Field(default_factory=dict, description="可选业务扩展参数")
+    enable_thinking_stream: bool = Field(
+        default=True,
+        description="是否开启节点思维链 SSE 流式推送",
+    )
+
+    @field_validator("text")
+    @classmethod
+    def _ensure_non_blank_text(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("text 不能为空白字符")
+        return value
 
 
 class {agent_pascal}Result(BaseModel):
-    """{agent_snake} 任务结构化执行输出。"""
+    """{agent_snake} 任务结构化执行输出（同时作为上游能力发现的 output_schema）。"""
 
     summary: str = Field(..., description="处理结果摘要")
     details: dict[str, Any] = Field(default_factory=dict, description="结构化结果明细")
@@ -219,14 +229,12 @@ def run_{agent_snake}(meta: {agent_pascal}TaskMetadata) -> {agent_pascal}Result:
     )
 '''
 
-AGENT_INIT_AI_TEMPLATE = '''"""{agent_snake} 业务域入口：边界校验、图执行与注册表挂载。"""
+AGENT_INIT_AI_TEMPLATE = '''"""{agent_snake} 业务域入口：能力契约声明、图执行与注册表挂载。"""
 
 from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
-
-from pydantic import ValidationError
 
 from agent.{agent_snake}.graph import (
     {agent_pascal}Deps,
@@ -235,29 +243,17 @@ from agent.{agent_snake}.graph import (
 )
 from agent.{agent_snake}.schemas import (
     {agent_pascal}QueryDetail,
+    {agent_pascal}Result,
     {agent_pascal}TaskMetadata,
 )
-from application.registry import AgentRegistry, AgentSpec
+from application.registry import AgentExample, AgentRegistry, AgentSpec
 from application.task_runner import TaskExecutionContext
-from domain.errors import invalid_param_error
 from domain.models import TaskRecord
 from infrastructure.ai.llm import LLMClient
 from infrastructure.ai.trace import StepTracer
 
 _PROMPT_DIR = Path(__file__).resolve().parents[2] / "prompts" / "{agent_snake}"
 {agent_upper}_TASK_TYPE = "{agent_snake}"
-
-
-def validate_{agent_snake}_input(metadata: dict[str, Any]) -> dict[str, Any]:
-    """在创建边界强类型解析 {agent_snake} 输入参数。"""
-    try:
-        parsed = {agent_pascal}TaskMetadata.model_validate(metadata)
-    except ValidationError as exc:
-        msg = exc.errors()[0]["msg"]
-        raise invalid_param_error(f"{agent_snake} 参数校验失败: {{msg}}") from exc
-    if not parsed.text.strip():
-        raise invalid_param_error("text 不能为空白字符")
-    return parsed.model_dump()
 
 
 def build_{agent_snake}_detail(
@@ -314,44 +310,47 @@ def register_{agent_snake}_agent(registry: AgentRegistry) -> None:
             queue_name="{queue_name}",
             id_prefix={agent_upper}_TASK_TYPE,
             supports_file_upload=False,
-            validate_input=validate_{agent_snake}_input,
+            display_name="{agent_name}",
+            description={agent_description_literal},
+            when_to_use="",
+            when_not_to_use="",
+            tags=("{agent_snake}",),
+            examples=(
+                AgentExample(
+                    description="{agent_name} 基础调用示例",
+                    input={{"text": "sample payload"}},
+                ),
+            ),
+            input_schema={agent_pascal}TaskMetadata,
+            output_schema={agent_pascal}Result,
+            latency_hint="{latency_hint}",
+            exposed_as_tool=True,
+            version="1.0.0",
             build_query_detail=build_{agent_snake}_detail,
             execute=execute_{agent_snake},
         )
     )
 '''
 
-AGENT_INIT_MINIMAL_TEMPLATE = '''"""{agent_snake} 业务域入口：边界校验、确定性执行与注册表挂载。"""
+AGENT_INIT_MINIMAL_TEMPLATE = (
+    '"""{agent_snake} 业务域入口：能力契约声明、确定性执行与注册表挂载。"""'
+    '''
 
 from __future__ import annotations
 
 from typing import Any
 
-from pydantic import ValidationError
-
 from agent.{agent_snake}.graph import run_{agent_snake}
 from agent.{agent_snake}.schemas import (
     {agent_pascal}QueryDetail,
+    {agent_pascal}Result,
     {agent_pascal}TaskMetadata,
 )
-from application.registry import AgentRegistry, AgentSpec
+from application.registry import AgentExample, AgentRegistry, AgentSpec
 from application.task_runner import TaskExecutionContext
-from domain.errors import invalid_param_error
 from domain.models import TaskRecord
 
 {agent_upper}_TASK_TYPE = "{agent_snake}"
-
-
-def validate_{agent_snake}_input(metadata: dict[str, Any]) -> dict[str, Any]:
-    """在创建边界强类型解析 {agent_snake} 输入参数。"""
-    try:
-        parsed = {agent_pascal}TaskMetadata.model_validate(metadata)
-    except ValidationError as exc:
-        msg = exc.errors()[0]["msg"]
-        raise invalid_param_error(f"{agent_snake} 参数校验失败: {{msg}}") from exc
-    if not parsed.text.strip():
-        raise invalid_param_error("text 不能为空白字符")
-    return parsed.model_dump()
 
 
 def build_{agent_snake}_detail(
@@ -391,12 +390,28 @@ def register_{agent_snake}_agent(registry: AgentRegistry) -> None:
             queue_name="{queue_name}",
             id_prefix={agent_upper}_TASK_TYPE,
             supports_file_upload=False,
-            validate_input=validate_{agent_snake}_input,
+            display_name="{agent_name}",
+            description={agent_description_literal},
+            when_to_use="",
+            when_not_to_use="",
+            tags=("{agent_snake}",),
+            examples=(
+                AgentExample(
+                    description="{agent_name} 基础调用示例",
+                    input={{"text": "sample payload"}},
+                ),
+            ),
+            input_schema={agent_pascal}TaskMetadata,
+            output_schema={agent_pascal}Result,
+            latency_hint="{latency_hint}",
+            exposed_as_tool=True,
+            version="1.0.0",
             build_query_detail=build_{agent_snake}_detail,
             execute=execute_{agent_snake},
         )
     )
 '''
+)
 
 AGENT_PROMPT_TEMPLATE = """# system
 You are a domain specialist assistant for {agent_name}.
@@ -415,26 +430,26 @@ AGENT_UNIT_TEST_TEMPLATE = '''"""{agent_snake} 业务域离线单元测试。"""
 from __future__ import annotations
 
 import pytest
+from pydantic import ValidationError
 
 from agent.{agent_snake} import (
     {agent_upper}_TASK_TYPE,
     build_{agent_snake}_detail,
     register_{agent_snake}_agent,
-    validate_{agent_snake}_input,
 )
+from agent.{agent_snake}.schemas import {agent_pascal}Result, {agent_pascal}TaskMetadata
 from application.registry import AgentRegistry
-from domain.errors import BusinessError
 from domain.models import TaskRecord, TaskStatus
 
 
-def test_validate_{agent_snake}_input_ok() -> None:
-    normalized = validate_{agent_snake}_input({{"text": "sample payload"}})
-    assert normalized["text"] == "sample payload"
+def test_{agent_snake}_input_schema_ok() -> None:
+    parsed = {agent_pascal}TaskMetadata.model_validate({{"text": "sample payload"}})
+    assert parsed.text == "sample payload"
 
 
-def test_validate_{agent_snake}_input_rejects_blank() -> None:
-    with pytest.raises(BusinessError):
-        validate_{agent_snake}_input({{"text": "   "}})
+def test_{agent_snake}_input_schema_rejects_blank() -> None:
+    with pytest.raises(ValidationError):
+        {agent_pascal}TaskMetadata.model_validate({{"text": "   "}})
 
 
 def test_register_{agent_snake}_and_detail() -> None:
@@ -443,6 +458,8 @@ def test_register_{agent_snake}_and_detail() -> None:
     spec = registry.get({agent_upper}_TASK_TYPE)
     assert spec is not None
     assert spec.queue_name == "{queue_name}"
+    assert spec.input_schema is {agent_pascal}TaskMetadata
+    assert spec.output_schema is {agent_pascal}Result
 
     task = TaskRecord(
         task_id="{agent_snake}_20260101_000000_abcd1234",
@@ -470,6 +487,7 @@ def generate_agent(
     *,
     agent_type: str = "workflow",
     queue_name: str = "interactive",
+    description: str = "",
 ) -> None:
     """在已有 V2 项目中生成 `agent/<name>/` 固定域拓扑骨架。"""
     resolved_type = agent_type.strip().lower()
@@ -491,13 +509,21 @@ def generate_agent(
     agent_pascal = "".join(word.capitalize() for word in agent_snake.split("_"))
     agent_upper = agent_snake.upper()
     agent_name = agent_snake.replace("_", " ").title()
+    resolved_queue = queue_name.strip() or "interactive"
+    resolved_description = (
+        description.strip()
+        or f"TODO: 请补充 {agent_name} 的核心能力、适用场景与输出说明（供上游主 Agent 调度使用）"
+    )
+    latency_hint = "long" if resolved_queue == "batch" else "short"
 
     namespace = {
         "agent_snake": agent_snake,
         "agent_pascal": agent_pascal,
         "agent_upper": agent_upper,
         "agent_name": agent_name,
-        "queue_name": queue_name.strip() or "interactive",
+        "queue_name": resolved_queue,
+        "latency_hint": latency_hint,
+        "agent_description_literal": repr(resolved_description),
     }
 
     agent_dir.mkdir(parents=True, exist_ok=True)
@@ -536,3 +562,8 @@ def generate_agent(
     console.print("[dim]请在 agent/__init__.py 的 register_all_agents 中添加两行注册:[/dim]")
     console.print(f"  from agent.{agent_snake} import register_{agent_snake}_agent")
     console.print(f"  register_{agent_snake}_agent(registry)")
+    if not description.strip():
+        console.print(
+            "[yellow]提示: 请在注册前补全 AgentSpec.description 与各 Schema 字段描述，"
+            "否则契约门禁将拒绝通过。[/yellow]"
+        )

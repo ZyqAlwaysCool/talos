@@ -16,17 +16,39 @@ Entry points:
 - `worker_main.py`: Procrastinate background worker consuming logical queues (`WORKER_QUEUES`).
 
 Layered layout and dependency direction (`api -> application -> domain <- infrastructure`, `agent -> domain & infrastructure/ai`):
-- `api/`: HTTP/SSE routers (`api/routers/`), request trace middleware (`middleware.py`), DI (`deps.py`), and unified response schemas (`schemas.py`). Delegates all business logic to `application/`.
-- `application/`: Task orchestration (`task_service.py`, `task_runner.py`), thinking aggregation & SSE streaming (`thinking_service.py`),{% if include_auth %} auth (`auth_service.py`),{% endif %} and agent registry (`registry.py`).
+- `api/`: HTTP/SSE routers (`api/routers/`: `health.py`, `catalog.py`, `tasks.py`, `thinking.py`, `admin.py`{% if include_auth %}, `auth.py`{% endif %}), request trace middleware (`middleware.py`), DI (`deps.py`), and unified response schemas (`schemas.py`). Delegates all business logic to `application/`.
+- `application/`: Agent capability catalog (`catalog_service.py`), task orchestration (`task_service.py`, `task_runner.py`), thinking aggregation & SSE streaming (`thinking_service.py`),{% if include_auth %} auth (`auth_service.py`),{% endif %} and agent registry (`registry.py`).
 - `domain/`: Pure domain models (`models.py`), error codes (`errors.py`), and port protocols (`ports.py`). Must have **zero imports** from `api`, `application`, `infrastructure`, or `agent`.
 - `infrastructure/`: Settings & startup validation (`config.py`), concurrency primitives (`concurrency.py`), logging (`logging.py`), runtime bootstrap (`runtime.py`), PostgreSQL repos (`database/`), Procrastinate queue (`queue/`), `LISTEN/NOTIFY` fan-out (`streaming/`), local file storage (`storage/`){% if include_ai %}, and shared AI base (`infrastructure/ai/`){% endif %}. Must never import `api`, `application`, or `agent`.
-- `agent/`: Isolated business domains (starting with `text_processor`), registered in `agent/__init__.py:register_all_agents`. Follow the uniform per-domain layout (`__init__.py`, `schemas.py`, `graph.py`, plus focused domain modules); cross-domain imports are forbidden unless explicitly allowlisted in architecture gates.
+- `agent/`: Isolated business domains (with `text_processor/` as the canonical example template), registered in `agent/__init__.py:register_all_agents`. Follow the uniform per-domain layout (`__init__.py`, `schemas.py`, `graph.py`, plus focused domain modules); cross-domain imports are forbidden unless explicitly allowlisted in architecture gates.
 {%- if include_ai %}
 - `prompts/`: Prompt templates grouped by domain.
 {%- endif %}
 - `migrations/`: Alembic schema migrations (`alembic.ini`).
 - `scripts/`: Non-Docker lifecycle (`start.sh`, `stop.sh`) and dual-platform offline packaging (`build.sh`).
-- `tests/`: Automated architecture gates and unit/integration suites (`contract/`, `unit/`).
+- `tests/`: Automated architecture & capability contract gates (`contract/`) and offline unit suites (`unit/`).
+
+## Agent Capability & Upstream Discovery Contract
+
+This service may be scheduled by an upstream orchestrator / Main Agent as a sub-tool. Follow these **mandatory** rules for every business agent (use `agent/text_processor/` as the reference implementation):
+
+1. **Never hand-write custom discovery HTTP routes**:
+   - The framework automatically exposes `GET /agents/catalog` and `GET /agents/catalog/{task_type}` via `api/routers/catalog.py` and `application/catalog_service.py` directly from `AgentRegistry`.
+   - Business domains MUST only declare metadata on `AgentSpec` and Pydantic schemas — never duplicate capability lists in `api/`.
+2. **Mandatory `AgentSpec` fields (Single Source of Truth)**:
+   - Every `AgentSpec` registration in `agent/<domain>/__init__.py` MUST declare:
+     - `display_name`: clear human/upstream-readable name.
+     - `description`: concise, specific description of what the agent does and what structured output it produces (at least 10 characters; **no `TODO` / `TBD` / `FIXME` / `待补充` / `请填写` placeholders**).
+     - `input_schema`: concrete Pydantic `BaseModel` subclass (`*TaskMetadata`).
+     - `output_schema`: concrete Pydantic `BaseModel` subclass (`*Result`).
+   - Strongly recommended scheduling metadata: `when_to_use`, `when_not_to_use`, `tags`, `examples` (each example's `input` MUST pass `input_schema.model_validate`), `latency_hint` (`"realtime"` | `"short"` | `"long"`), and `version`.
+   - Set `exposed_as_tool=False` only for internal/ops agents that upstream orchestrators should not discover or invoke.
+3. **Schema descriptions & automatic boundary validation**:
+   - `TaskService` automatically validates incoming `metadata` against `AgentSpec.input_schema` at task creation boundaries. Put field and cross-field constraints in Pydantic `Field(...)` / `@field_validator` / `@model_validator`; only set `validate_input` when additional custom synchronous hooks are needed.
+   - **Every exposed field** in both `input_schema` and `output_schema` MUST carry a clear, non-empty `Field(..., description=...)` (including enum/format semantics) so upstream LLMs can construct accurate tool calls and parse results.
+   - If an agent accepts uploaded files (`supports_file_upload=True`), you MUST provide `file_upload_spec=FileUploadSpec(...)` describing the expected file and extensions. Any server-injected internal field (such as `file_path`) MUST be marked with `json_schema_extra={"x-internal": True}` (or listed in `internal_input_fields`) so it is stripped from exported JSON Schemas.
+4. **Enforced by contract gates**:
+   - All capability rules above are enforced offline by `tests/contract/test_architecture_gates.py` and `tests/contract/test_agent_catalog_contract.py`. Adding or modifying an agent is incomplete until both pass with 0 errors.
 
 ## Architecture & Code Quality
 
@@ -46,8 +68,8 @@ Layered layout and dependency direction (`api -> application -> domain <- infras
 uv run ruff check .
 uv run pyright
 
-# 2. Architecture gates & offline unit tests (no PostgreSQL required)
-uv run pytest tests/contract/test_architecture_gates.py tests/unit -q
+# 2. Architecture & capability contract gates + offline unit tests (no PostgreSQL required)
+uv run pytest tests/contract tests/unit -q
 ```
 
 ## Dependencies & Dual-Platform Compatibility

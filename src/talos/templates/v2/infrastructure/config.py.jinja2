@@ -54,6 +54,9 @@ class AppSettings(BaseSettings):
     pg_pool_max_size: int = Field(default=20, ge=1)  # 连接池最大连接数
 
     # 服务与日志
+    service_name: str = "{{ project_name }}"  # 对外暴露的编排服务名称
+    service_version: str = "0.1.0"  # 对外暴露的服务版本号
+    service_description: str = "{{ project_name }} AI Agent orchestration service"  # 服务能力总览描述
     server_host: str = "0.0.0.0"  # API 监听地址
     server_port: int = {{ server_port }}  # API 监听端口
     log_level: str = "INFO"  # 日志级别（DEBUG/INFO/WARNING/ERROR）

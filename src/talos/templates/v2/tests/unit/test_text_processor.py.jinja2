@@ -3,29 +3,30 @@
 from __future__ import annotations
 
 import pytest
+from pydantic import ValidationError
 
 from agent.text_processor import (
     TEXT_PROCESSOR_TASK_TYPE,
     build_text_processor_detail,
     register_text_processor_agent,
-    validate_text_processor_input,
 )
 from agent.text_processor.graph import run_deterministic_text_processor
-from agent.text_processor.schemas import TextProcessorTaskMetadata
+from agent.text_processor.schemas import TextProcessorResult, TextProcessorTaskMetadata
 from application.registry import AgentRegistry
-from domain.errors import BusinessError
 from domain.models import TaskRecord, TaskStatus
 
 
-def test_validate_text_processor_input_accepts_valid_payload() -> None:
-    normalized = validate_text_processor_input({"text": "Hello Talos V2", "mode": "keywords"})
-    assert normalized["text"] == "Hello Talos V2"
-    assert normalized["mode"] == "keywords"
+def test_text_processor_input_schema_accepts_valid_payload() -> None:
+    parsed = TextProcessorTaskMetadata.model_validate(
+        {"text": "Hello Talos V2", "mode": "keywords"}
+    )
+    assert parsed.text == "Hello Talos V2"
+    assert parsed.mode == "keywords"
 
 
-def test_validate_text_processor_input_rejects_blank_text() -> None:
-    with pytest.raises(BusinessError):
-        validate_text_processor_input({"text": "   "})
+def test_text_processor_input_schema_rejects_blank_text() -> None:
+    with pytest.raises(ValidationError):
+        TextProcessorTaskMetadata.model_validate({"text": "   "})
 
 
 def test_deterministic_processor_computes_stats_and_keywords() -> None:
@@ -42,6 +43,9 @@ def test_register_and_build_query_detail() -> None:
     spec = registry.get(TEXT_PROCESSOR_TASK_TYPE)
     assert spec is not None
     assert spec.queue_name == "interactive"
+    assert spec.input_schema is TextProcessorTaskMetadata
+    assert spec.output_schema is TextProcessorResult
+    assert spec.exposed_as_tool is True
 
     record = TaskRecord(
         task_id="text_processor_20260101_000000_abcd1234",

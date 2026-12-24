@@ -26,8 +26,17 @@ def create_agent(
         str | None,
         typer.Option("--queue", "-q", help="绑定的逻辑队列名（如 interactive / batch）"),
     ] = None,
+    description: Annotated[
+        str | None,
+        typer.Option(
+            "--description",
+            "-d",
+            help="Agent 能力说明（供上游主 Agent 调度感知；留空则生成 TODO 占位符）",
+        ),
+    ] = None,
 ) -> None:
     """在已有 V2 项目中创建新的 `agent/<name>/` 业务域骨架。"""
+    interactive = agent_type is None or queue is None
     if agent_type is not None:
         resolved_type = agent_type.strip().lower()
         if resolved_type not in VALID_AGENT_TYPES:
@@ -64,4 +73,23 @@ def create_agent(
             console.print("[yellow]已取消[/yellow]")
             raise typer.Exit(0)
 
-    generate_agent(name, agent_type=resolved_type, queue_name=resolved_queue)
+    if description is not None:
+        resolved_description = description.strip()
+    elif interactive:
+        answer = questionary.text(
+            "输入 Agent 能力说明（供上游主 Agent 调度使用，可直接回车留空稍后补全）:",
+            default="",
+        ).ask()
+        if answer is None:
+            console.print("[yellow]已取消[/yellow]")
+            raise typer.Exit(0)
+        resolved_description = answer.strip()
+    else:
+        resolved_description = ""
+
+    generate_agent(
+        name,
+        agent_type=resolved_type,
+        queue_name=resolved_queue,
+        description=resolved_description,
+    )

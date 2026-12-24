@@ -17,12 +17,14 @@ from api.routers.admin import admin_router
 {%- if include_auth %}
 from api.routers.auth import auth_router
 {%- endif %}
+from api.routers.catalog import catalog_router
 from api.routers.health import health_router
 from api.routers.tasks import task_router
 from api.routers.thinking import thinking_router
 {%- if include_auth %}
 from application.auth_service import AuthService
 {%- endif %}
+from application.catalog_service import CatalogService
 from application.registry import AgentRegistry
 from application.task_service import TaskService
 from application.thinking_service import ThinkingStreamService
@@ -43,6 +45,7 @@ class AppContainer:
     settings: AppSettings
     db_pool: DatabasePool
     queue_runtime: ProcrastinateQueueRuntime
+    catalog_service: CatalogService
     task_service: TaskService
     thinking_service: ThinkingStreamService
 {%- if include_auth %}
@@ -67,6 +70,7 @@ def _build_container(
 {%- if include_auth %}
     auth_repo = PgAuthUserRepository(infra.db_pool)
 {%- endif %}
+    catalog_service = CatalogService(registry=registry, settings=settings)
     task_service = TaskService(
         registry=registry,
         pool=infra.db_pool,
@@ -93,6 +97,7 @@ def _build_container(
         settings=settings,
         db_pool=infra.db_pool,
         queue_runtime=infra.queue_runtime,
+        catalog_service=catalog_service,
         task_service=task_service,
         thinking_service=thinking_service,
 {%- if include_auth %}
@@ -141,8 +146,8 @@ def create_app(
         logger.info("Application shutdown complete")
 
     app = FastAPI(
-        title="{{ project_name }}",
-        version="0.1.0",
+        title=resolved_settings.service_name,
+        version=resolved_settings.service_version,
         lifespan=lifespan,
     )
     app.add_middleware(RequestTraceMiddleware)
@@ -152,6 +157,7 @@ def create_app(
     app.add_exception_handler(Exception, global_exception_handler)  # type: ignore[arg-type]
 
     app.include_router(health_router)
+    app.include_router(catalog_router)
     app.include_router(task_router)
     app.include_router(thinking_router)
     app.include_router(admin_router)

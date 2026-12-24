@@ -381,3 +381,102 @@ def test_code_complexity_and_nesting_within_bounds() -> None:
     assert CORE_FUNCTIONS <= found_core, (
         f"core functions not found: {sorted(CORE_FUNCTIONS - found_core)}"
     )
+
+
+_REQUIRED_AGENT_SPEC_KWARGS = frozenset(
+    {
+        "display_name",
+        "description",
+        "input_schema",
+        "output_schema",
+        "build_query_detail",
+        "execute",
+    }
+)
+_PLACEHOLDER_PATTERNS = (
+    re.compile(r"\btodo\b", re.IGNORECASE),
+    re.compile(r"\btbd\b", re.IGNORECASE),
+    re.compile(r"\bfixme\b", re.IGNORECASE),
+    re.compile(r"\bplaceholder\b", re.IGNORECASE),
+    re.compile(r"待补充|请填写|请补充"),
+)
+_MIN_DESCRIPTION_LENGTH = 10
+
+
+def _registered_agent_domains() -> set[str]:
+    """从 agent/__init__.py 静态提取已挂载的业务域目录名。"""
+    init_path = PROJECT_ROOT / "agent" / "__init__.py"
+    domains: set[str] = set()
+    for _, module in _iter_imported_modules(init_path):
+        parts = module.split(".")
+        if parts[0] == "agent" and len(parts) >= 2:
+            domains.add(parts[1])
+    return domains
+
+
+def _extract_literal_str(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    return None
+
+
+def _has_placeholder(text: str) -> bool:
+    return any(pattern.search(text) for pattern in _PLACEHOLDER_PATTERNS)
+
+
+def _iter_agent_spec_calls(path: Path) -> list[ast.Call]:
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    calls: list[ast.Call] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        is_spec = (isinstance(func, ast.Name) and func.id == "AgentSpec") or (
+            isinstance(func, ast.Attribute) and func.attr == "AgentSpec"
+        )
+        if is_spec:
+            calls.append(node)
+    return calls
+
+
+def test_agent_specs_declare_capability_contract_statically() -> None:
+    """静态校验能力发现模块齐全，且所有业务域 AgentSpec 声明完整契约、已注册域无占位符。"""
+    assert (PROJECT_ROOT / "api" / "routers" / "catalog.py").is_file()
+    assert (PROJECT_ROOT / "application" / "catalog_service.py").is_file()
+
+    registered_domains = _registered_agent_domains()
+    assert registered_domains, "agent/__init__.py must register at least one agent domain"
+
+    violations: list[str] = []
+    for init_path in sorted((PROJECT_ROOT / "agent").glob("*/__init__.py")):
+        domain = init_path.parent.name
+        calls = _iter_agent_spec_calls(init_path)
+        if not calls:
+            violations.append(f"agent/{domain}/__init__.py: missing AgentSpec registration")
+            continue
+        for call in calls:
+            kw_map = {kw.arg: kw.value for kw in call.keywords if kw.arg}
+            missing = sorted(_REQUIRED_AGENT_SPEC_KWARGS - set(kw_map))
+            if missing:
+                violations.append(
+                    f"agent/{domain}/__init__.py:{call.lineno}: AgentSpec missing {missing}"
+                )
+            if domain not in registered_domains:
+                continue
+            for field_name in ("display_name", "description", "when_to_use", "when_not_to_use"):
+                value_node = kw_map.get(field_name)
+                if value_node is None:
+                    continue
+                literal = _extract_literal_str(value_node)
+                if literal is None:
+                    continue
+                if _has_placeholder(literal):
+                    violations.append(
+                        f"agent/{domain}/__init__.py:{call.lineno}: {field_name} contains placeholder"
+                    )
+                if field_name == "description" and len(literal.strip()) < _MIN_DESCRIPTION_LENGTH:
+                    violations.append(
+                        f"agent/{domain}/__init__.py:{call.lineno}: description too short (<{_MIN_DESCRIPTION_LENGTH})"
+                    )
+
+    assert violations == [], "agent capability contract violations: " + "; ".join(violations)

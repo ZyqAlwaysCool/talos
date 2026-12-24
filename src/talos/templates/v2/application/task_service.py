@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from loguru import logger
+from pydantic import ValidationError
 
 from application.registry import AgentRegistry, AgentSpec
 from application.thinking_service import build_workflow_views
@@ -57,11 +58,27 @@ class TaskService:
             raise invalid_param_error(f"未注册的 task_type: {task_type}")
         return spec
 
+    def _validate_with_schema(
+        self, spec: AgentSpec, metadata: dict[str, Any]
+    ) -> dict[str, Any]:
+        """基于 AgentSpec.input_schema 执行默认强类型边界校验。"""
+        try:
+            parsed = spec.input_schema.model_validate(metadata)
+        except ValidationError as exc:
+            first_error = exc.errors()[0]
+            loc = ".".join(str(part) for part in first_error.get("loc", ()))
+            msg = str(first_error.get("msg", "参数校验失败"))
+            detail = f"{spec.task_type} 参数校验失败 ({loc}): {msg}" if loc else (
+                f"{spec.task_type} 参数校验失败: {msg}"
+            )
+            raise invalid_param_error(detail) from exc
+        return parsed.model_dump()
+
     async def _validate_metadata(
         self, spec: AgentSpec, metadata: dict[str, Any]
     ) -> dict[str, Any]:
-        """执行同步输入校验与可选异步预处理钩子。"""
-        normalized = dict(metadata)
+        """执行默认 Schema 校验、可选同步补充校验与可选异步预处理钩子。"""
+        normalized = self._validate_with_schema(spec, dict(metadata))
         if spec.validate_input is not None:
             normalized = spec.validate_input(normalized)
         if spec.prepare_input is not None:
@@ -152,6 +169,8 @@ class TaskService:
         meta = {**metadata, "file_path": saved_path}
         try:
             normalized = await self._validate_metadata(spec, meta)
+            # 若业务输入模型未显式声明 file_path，保留服务端落盘路径供 Worker 执行读取
+            normalized.setdefault("file_path", saved_path)
             await self._persist_task(
                 task_id=task_id,
                 task_type=task_type,

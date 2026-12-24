@@ -52,8 +52,9 @@ cp .env.example .env.local
 # 4. 自动建库、执行迁移并启动 API + Worker
 ./scripts/start.sh
 
-# 5. 健康检查与示例任务验证
+# 5. 健康检查、能力目录发现与示例任务验证
 curl http://127.0.0.1:19999/health
+curl http://127.0.0.1:19999/agents/catalog
 
 curl -X POST http://127.0.0.1:19999/agents/task/create \
   -H "Content-Type: application/json" \
@@ -124,15 +125,15 @@ my-agent/
 │   ├── streaming/                    # PG 思维链微批存储与单连接 LISTEN/NOTIFY 扇出
 │   ├── storage/                      # 本地文件存储（防越权路径校验 + 0=不限制大小）
 │   └── ai/                           # （Standard/Full）LLMClient、StepTracer、提示词、RAG、文档解析
-├── application/                      # AgentRegistry、TaskService、TaskRunner、ThinkingStreamService、AuthService
-├── api/                              # 薄路由层（/health、/agents/task/*、/agents/thinking/stream、/auth/*）
+├── application/                      # AgentRegistry、CatalogService、TaskService、TaskRunner、ThinkingStreamService、AuthService
+├── api/                              # 薄路由层（/health、/agents/catalog*、/agents/task/*、/agents/thinking/stream、/auth/*）
 ├── agent/                            # 隔离的业务域目录
 │   ├── __init__.py                   # register_all_agents(registry) 统一注册入口
-│   └── text_processor/               # 示例业务域（__init__.py、schemas.py、graph.py）
+│   └── text_processor/               # 示例业务域模板（__init__.py、schemas.py、graph.py）
 ├── prompts/                          # （Standard/Full）按业务域组织的提示词模板
 └── tests/
-    ├── contract/test_architecture_gates.py  # 全层依赖矩阵、并发原语、复杂度与容器对称性门禁
-    └── unit/test_text_processor.py          # 开箱即用的离线单元测试
+    ├── contract/                     # 全层依赖矩阵、并发/复杂度、能力目录契约与容器对称性门禁
+    └── unit/test_text_processor.py   # 开箱即用的离线单元测试
 ```
 
 ## 添加新 Agent
@@ -142,8 +143,8 @@ my-agent/
 ```bash
 talos create agent invoice-review
 
-# 或非交互指定类型与队列：
-talos create agent invoice-review --type workflow --queue batch
+# 或非交互指定类型、队列与能力说明：
+talos create agent invoice-review --type workflow --queue batch --description "审核报销发票抬头、税号与明细金额。"
 ```
 
 然后在 `agent/__init__.py` 的 `register_all_agents` 中追加两行注册即可生效：

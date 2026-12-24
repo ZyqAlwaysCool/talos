@@ -52,8 +52,9 @@ cp .env.example .env.local
 # 4. Run database migrations (auto-creates missing PG database) & start API + Worker
 ./scripts/start.sh
 
-# 5. Verify health & run the example agent
+# 5. Verify health, discover agent catalog & run the example agent
 curl http://127.0.0.1:19999/health
+curl http://127.0.0.1:19999/agents/catalog
 
 curl -X POST http://127.0.0.1:19999/agents/task/create \
   -H "Content-Type: application/json" \
@@ -124,15 +125,15 @@ my-agent/
 │   ├── streaming/                    # PG thinking event store (micro-batch) & LISTEN/NOTIFY fan-out
 │   ├── storage/                      # LocalFileStorage (path guard + optional size limit)
 │   └── ai/                           # (Standard/Full) LLMClient, StepTracer, prompt, RAG, docs
-├── application/                      # AgentRegistry, TaskService, TaskRunner, ThinkingStreamService, AuthService
-├── api/                              # Thin FastAPI routers (/health, /agents/task/*, /agents/thinking/stream, /auth/*)
+├── application/                      # AgentRegistry, CatalogService, TaskService, TaskRunner, ThinkingStreamService, AuthService
+├── api/                              # Thin FastAPI routers (/health, /agents/catalog*, /agents/task/*, /agents/thinking/stream, /auth/*)
 ├── agent/                            # Isolated business domains
 │   ├── __init__.py                   # register_all_agents(registry)
-│   └── text_processor/               # Example domain (__init__.py, schemas.py, graph.py)
+│   └── text_processor/               # Canonical example domain (__init__.py, schemas.py, graph.py)
 ├── prompts/                          # (Standard/Full) Domain prompt templates
 └── tests/
-    ├── contract/test_architecture_gates.py  # Layer direction matrix, concurrency, complexity & Docker symmetry gates
-    └── unit/test_text_processor.py          # Starter offline unit tests
+    ├── contract/                     # Layer direction, concurrency, complexity, capability catalog & Docker symmetry gates
+    └── unit/test_text_processor.py   # Starter offline unit tests
 ```
 
 ## Add a New Agent
@@ -143,7 +144,7 @@ Generate a V2 business domain under `agent/<name>/` (`__init__.py`, `schemas.py`
 talos create agent invoice-review
 
 # Non-interactive:
-talos create agent invoice-review --type workflow --queue batch
+talos create agent invoice-review --type workflow --queue batch --description "Audit invoice headers, tax IDs, and line items."
 ```
 
 Then register it in `agent/__init__.py:register_all_agents`:

@@ -1,4 +1,4 @@
-"""text_processor 示例智能体入口：边界校验、任务执行与注册表挂载。"""
+"""text_processor 示例智能体入口：能力契约声明、任务执行与注册表挂载。"""
 
 from __future__ import annotations
 
@@ -6,8 +6,6 @@ from __future__ import annotations
 from pathlib import Path
 {% endif -%}
 from typing import Any
-
-from pydantic import ValidationError
 
 {% if include_ai -%}
 from agent.text_processor.graph import (
@@ -20,11 +18,11 @@ from agent.text_processor.graph import run_deterministic_text_processor
 {% endif -%}
 from agent.text_processor.schemas import (
     TextProcessorQueryDetail,
+    TextProcessorResult,
     TextProcessorTaskMetadata,
 )
-from application.registry import AgentRegistry, AgentSpec
+from application.registry import AgentExample, AgentRegistry, AgentSpec
 from application.task_runner import TaskExecutionContext
-from domain.errors import invalid_param_error
 from domain.models import TaskRecord
 {% if include_ai -%}
 from infrastructure.ai.llm import LLMClient
@@ -33,17 +31,6 @@ from infrastructure.ai.trace import StepTracer
 _PROMPT_DIR = Path(__file__).resolve().parents[2] / "prompts" / "text_processor"
 {% endif %}
 TEXT_PROCESSOR_TASK_TYPE = "text_processor"
-
-
-def validate_text_processor_input(metadata: dict[str, Any]) -> dict[str, Any]:
-    """在创建边界强类型解析 text_processor 输入参数。"""
-    try:
-        parsed = TextProcessorTaskMetadata.model_validate(metadata)
-    except ValidationError as exc:
-        raise invalid_param_error(f"text_processor 参数校验失败: {exc.errors()[0]['msg']}") from exc
-    if not parsed.text.strip():
-        raise invalid_param_error("text 不能为空白字符")
-    return parsed.model_dump()
 
 
 def build_text_processor_detail(
@@ -99,14 +86,35 @@ async def execute_text_processor(ctx: TaskExecutionContext) -> dict[str, Any]:
 
 
 def register_text_processor_agent(registry: AgentRegistry) -> None:
-    """将 text_processor 业务规格注册到全局 AgentRegistry。"""
+    """将 text_processor 示例业务规格注册到全局 AgentRegistry。"""
     registry.register(
         AgentSpec(
             task_type=TEXT_PROCESSOR_TASK_TYPE,
             queue_name="interactive",
             id_prefix=TEXT_PROCESSOR_TASK_TYPE,
             supports_file_upload=False,
-            validate_input=validate_text_processor_input,
+            display_name="文本处理智能体",
+            description=(
+                "对输入纯文本执行摘要提炼、关键词提取或排版空白规范化，"
+                "返回包含处理摘要、词数字符统计与关键词列表的结构化结果。"
+            ),
+            when_to_use="当上游需要对一段纯文本生成摘要、提取主题关键词或清洗冗余空白字符时使用。",
+            when_not_to_use="不适用于二进制文档解析、外部知识库检索或需要联网获取实时信息的任务。",
+            tags=("nlp", "text", "example"),
+            examples=(
+                AgentExample(
+                    description="提取输入文本的核心关键词",
+                    input={
+                        "text": "人工智能正在重塑软件工程开发方式。",
+                        "mode": "keywords",
+                    },
+                ),
+            ),
+            input_schema=TextProcessorTaskMetadata,
+            output_schema=TextProcessorResult,
+            latency_hint="short",
+            exposed_as_tool=True,
+            version="1.0.0",
             build_query_detail=build_text_processor_detail,
             execute=execute_text_processor,
         )

@@ -22,8 +22,9 @@ cp .env.example .env.local
 # 3. Migrate database & start API + Worker
 ./scripts/start.sh
 
-# 4. Health check
+# 4. Health check & upstream capability catalog discovery
 curl http://127.0.0.1:{{ server_port }}/health
+curl http://127.0.0.1:{{ server_port }}/agents/catalog
 
 # 5. Create & query a task
 curl -X POST http://127.0.0.1:{{ server_port }}/agents/task/create \
@@ -54,15 +55,15 @@ docker compose --env-file .env.docker -f docker-compose.arm64.yml up -d
 ## Add a New Agent
 
 ```bash
-talos create agent my-agent
+talos create agent my-agent --description "Describe what this agent does for upstream scheduling"
 ```
 
-Register the new domain in `agent/__init__.py:register_all_agents`.
+Register the new domain in `agent/__init__.py:register_all_agents` (refer to `agent/text_processor/` as the canonical example template).
 
 ## Verification
 
 ```bash
 uv run ruff check .
 uv run pyright
-uv run pytest tests/contract/test_architecture_gates.py tests/unit -q
+uv run pytest tests/contract tests/unit -q
 ```

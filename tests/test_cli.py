@@ -130,6 +130,8 @@ def test_cli_new_noninteractive_and_create_agent(tmp_path: Path) -> None:
             "workflow",
             "--queue",
             "batch",
+            "--description",
+            "审核报销发票抬头、税号与明细金额是否符合财务规范。",
         ],
         capture_output=True,
         text=True,
@@ -138,7 +140,12 @@ def test_cli_new_noninteractive_and_create_agent(tmp_path: Path) -> None:
     assert create_res.returncode == 0, (
         f"talos create agent 失败: {create_res.stdout}\n{create_res.stderr}"
     )
-    assert (project_dir / "agent" / "invoice_review" / "__init__.py").is_file()
+    invoice_init = project_dir / "agent" / "invoice_review" / "__init__.py"
+    assert invoice_init.is_file()
+    invoice_init_text = invoice_init.read_text(encoding="utf-8")
+    assert "审核报销发票抬头、税号与明细金额是否符合财务规范。" in invoice_init_text
+    assert "input_schema=InvoiceReviewTaskMetadata" in invoice_init_text
+    assert "output_schema=InvoiceReviewResult" in invoice_init_text
     assert (project_dir / "agent" / "invoice_review" / "schemas.py").is_file()
     assert (project_dir / "agent" / "invoice_review" / "graph.py").is_file()
     assert (project_dir / "prompts" / "invoice_review" / "default.md").is_file()
@@ -192,7 +199,20 @@ def test_generate_minimal_project(tmp_path: Path) -> None:
         assert (project_dir / "infrastructure" / "database" / "bootstrap.py").is_file()
         assert (project_dir / "infrastructure" / "queue" / "procrastinate_app.py").is_file()
         assert (project_dir / "infrastructure" / "streaming" / "pg_event_store.py").is_file()
+        assert (project_dir / "application" / "catalog_service.py").is_file()
+        assert (project_dir / "api" / "routers" / "catalog.py").is_file()
+        assert (project_dir / "tests" / "contract" / "test_agent_catalog_contract.py").is_file()
         assert (project_dir / "agent" / "text_processor" / "graph.py").is_file()
+
+        agents_md = (project_dir / "AGENTS.md").read_text(encoding="utf-8")
+        assert "Agent Capability & Upstream Discovery Contract" in agents_md
+        assert "/agents/catalog" in agents_md
+
+        example_init = (project_dir / "agent" / "text_processor" / "__init__.py").read_text(
+            encoding="utf-8"
+        )
+        assert "input_schema=TextProcessorTaskMetadata" in example_init
+        assert "output_schema=TextProcessorResult" in example_init
 
         # Minimal 且未开鉴权时，不含 AI / RAG / Auth 模块
         assert not (project_dir / "infrastructure" / "ai").exists()
@@ -314,6 +334,12 @@ def test_generate_agent_inside_minimal_project(tmp_path: Path) -> None:
         )
         assert "infrastructure.ai" not in graph_text
         assert "def run_rule_checker" in graph_text
+        init_text = (project_dir / "agent" / "rule_checker" / "__init__.py").read_text(
+            encoding="utf-8"
+        )
+        assert "TODO:" in init_text
+        assert "input_schema=RuleCheckerTaskMetadata" in init_text
+        assert "output_schema=RuleCheckerResult" in init_text
         _assert_generated_project_clean(project_dir)
     finally:
         os.chdir(original_cwd)
