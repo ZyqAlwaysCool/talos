@@ -32,6 +32,12 @@ _TERMINAL_STATUSES = frozenset(
 )
 
 
+def _format_exception(exc: BaseException) -> str:
+    """格式化异常摘要，避免 str(exc) 为空（如 httpx.PoolTimeout）导致日志和失败原因缺失。"""
+    detail = str(exc).strip()
+    return detail or type(exc).__name__
+
+
 @dataclass
 class TaskExecutionContext:
     """传递给智能体 execute 回调的可变执行上下文。"""
@@ -214,7 +220,7 @@ class TaskRunner:
                 logger.warning(
                     "emit task_done on cancel failed task_id={} error={}",
                     task_id,
-                    exc,
+                    _format_exception(exc),
                 )
         await self._flush_safe(task_id)
         try:
@@ -222,7 +228,11 @@ class TaskRunner:
             if latest is not None and latest.status not in _TERMINAL_STATUSES:
                 await self._task_repo.update_status(task_id, TaskStatus.CANCELLED)
         except Exception as exc:  # noqa: BLE001 - 取消收尾尽力而为
-            logger.warning("mark cancelled failed task_id={} error={}", task_id, exc)
+            logger.warning(
+                "mark cancelled failed task_id={} error={}",
+                task_id,
+                _format_exception(exc),
+            )
 
     async def _handle_failure(
         self,
@@ -235,6 +245,7 @@ class TaskRunner:
     ) -> None:
         duration_ms = int((time.perf_counter() - started) * 1000)
         max_attempts = self._settings.worker_max_attempts
+        error_summary = _format_exception(exc)
         terminal = isinstance(exc, NonRetryableError) or attempt >= max_attempts
         if terminal:
             logger.error(
@@ -243,9 +254,9 @@ class TaskRunner:
                 attempt,
                 max_attempts,
                 duration_ms,
-                exc,
+                error_summary,
             )
-            await self._mark_failed(task_id, attempt, exc, ctx)
+            await self._mark_failed(task_id, attempt, error_summary, ctx)
         else:
             logger.warning(
                 "task_retry_scheduled task_type={} attempt={}/{} duration_ms={} error={}",
@@ -253,7 +264,7 @@ class TaskRunner:
                 attempt,
                 max_attempts,
                 duration_ms,
-                exc,
+                error_summary,
             )
         # 瞬态失败：仅刷出已写思维链，保留当前状态交由队列指数退避重试
         await self._flush_safe(task_id)
@@ -262,24 +273,24 @@ class TaskRunner:
         self,
         task_id: str,
         attempt: int,
-        exc: Exception,
+        error_summary: str,
         ctx: TaskExecutionContext | None,
     ) -> None:
         try:
             await self._task_repo.update_status(
                 task_id,
                 TaskStatus.FAILED,
-                failed_reason=str(exc),
-                error_message=str(exc),
+                failed_reason=error_summary,
+                error_message=error_summary,
             )
             if ctx is not None:
-                await self._emit_task_done(ctx, "failed", str(exc))
+                await self._emit_task_done(ctx, "failed", error_summary)
         except Exception as cleanup_exc:  # noqa: BLE001 - 不掩盖原始业务异常
             logger.warning(
                 "mark failed task_id={} attempt={} error={}",
                 task_id,
                 attempt,
-                cleanup_exc,
+                _format_exception(cleanup_exc),
             )
 
     async def _emit_task_done(
@@ -315,4 +326,8 @@ class TaskRunner:
         try:
             await self._flush(task_id)
         except Exception as exc:  # noqa: BLE001 - 收尾 flush 失败不掩盖主异常
-            logger.warning("flush thinking events failed task_id={} error={}", task_id, exc)
+            logger.warning(
+                "flush thinking events failed task_id={} error={}",
+                task_id,
+                _format_exception(exc),
+            )

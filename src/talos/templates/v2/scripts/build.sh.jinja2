@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# 多平台离线镜像打包脚本：构建 amd64/arm64 镜像、拉起临时容器自测 /health 与 Worker，通过后导出离线 tar 包。
+# 多平台离线交付包构建脚本：
+# 构建 amd64/arm64 应用镜像，默认拉起临时容器完成迁移、/health 与 Worker 自测，
+# 通过后在 dist/<bundle_dir>/ 输出离线镜像包、对应模式的 docker-compose.yml 与预填好的 .env.docker.example。
 
 set -euo pipefail
 
@@ -7,19 +9,22 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 PLATFORM=""
-IMAGE_NAME="{{ project_kebab }}"
 IMAGE_TAG=""
-PG_IMAGE="postgres:16-alpine"
-INCLUDE_PG=true
-OUTPUT_DIR="${PROJECT_ROOT}/dist"
+PG_MODE="bundled"
 USE_GZIP=false
 NO_CACHE=false
 RUN_SMOKE=true
-SMOKE_TIMEOUT=45
+
+# 低频配置项支持通过环境变量覆盖，不占用 CLI 参数
+IMAGE_NAME="${IMAGE_NAME:-{{ project_kebab }}}"
+PG_IMAGE="${PG_IMAGE:-postgres:16-alpine}"
+OUTPUT_DIR="${OUTPUT_DIR:-${PROJECT_ROOT}/dist}"
+SMOKE_TIMEOUT="${SMOKE_TIMEOUT:-45}"
 
 # 记录当前自测创建的临时资源，确保异常中断时也能完整清理
 ACTIVE_SMOKE_CONTAINERS=()
 ACTIVE_SMOKE_NETWORK=""
+BUILT_BUNDLES=()
 
 cleanup_smoke_resources() {
   if [[ ${#ACTIVE_SMOKE_CONTAINERS[@]} -gt 0 ]]; then
@@ -38,35 +43,36 @@ usage() {
   cat <<'EOF'
 用法: ./scripts/build.sh --platform <amd64|arm64|all> [选项]
 
-在本地构建目标平台的 Docker 镜像，默认拉起临时容器完成迁移、API /health 与 Worker 自测，
-确认无报错后自动清理临时容器并导出离线 tar 包。
+在本地构建目标平台的 Docker 镜像并执行临时容器自测，通过后在 dist/ 下生成自包含离线交付目录
+（含镜像包、对应平台与 PG 模式的 docker-compose.yml 及预填镜像名的 .env.docker.example）。
 
 必填参数:
-  -p, --platform <amd64|arm64|all>   目标架构平台（必填，支持单平台或同时打双平台包）
+  -p, --platform <amd64|arm64|all>   目标架构平台（必填，支持单平台或双平台）
 
 可选参数:
-  -i, --image <name>                 应用镜像名称（默认: {{ project_kebab }}）
-  -t, --tag <tag>                    应用镜像标签（单平台默认 amd64->latest / arm64->arm64；
+  -t, --tag <tag>                    应用镜像标签（默认 amd64->latest / arm64->arm64；
                                      传 all 且指定 --tag v1.0.0 时自动拆为 v1.0.0-amd64 / v1.0.0-arm64）
-      --pg-image <image>             PostgreSQL 镜像（默认: postgres:16-alpine）
-      --include-pg                   离线包中一并打包对应平台的 PostgreSQL 镜像（默认开启）
-      --no-pg                        仅打包应用镜像，不打包 PostgreSQL（适合增量更新）
-  -o, --output-dir <dir>             离线包输出目录（默认: ./dist）
-      --gzip                         使用 gzip 压缩输出 .tar.gz（默认输出 .tar）
+      --pg <bundled|external>        数据库部署模式（默认: bundled）
+                                       bundled  : 打包应用 + PostgreSQL 镜像 + 内置 PG 版 compose
+                                       external : 仅打包应用镜像 + 外部 PG 版 compose（无本地 PG 容器）
+      --gzip                         使用 gzip 压缩镜像包为 images.tar.gz（默认 images.tar）
       --no-cache                     构建镜像时禁用 Docker 缓存
       --skip-smoke                   跳过构建后的临时容器自测
-      --smoke-timeout <sec>          自测等待 /health 就绪超时秒数（默认: 45）
   -h, --help                         显示帮助信息
 
+可选环境变量覆盖（低频）:
+  IMAGE_NAME (默认 {{ project_kebab }}) / PG_IMAGE (默认 postgres:16-alpine)
+  OUTPUT_DIR (默认 ./dist)       / SMOKE_TIMEOUT (默认 45 秒)
+
 示例:
-  # 打包 amd64 全量离线包（含 postgres:16-alpine，默认执行容器自测）
+  # 打包 amd64 内置 PG 完整交付包
   ./scripts/build.sh --platform amd64 --tag v1.0.0
 
-  # 在 amd64 开发机交叉打包 arm64 应用增量包（含自测，不重复打 postgres）
-  ./scripts/build.sh --platform arm64 --tag v1.0.0-arm64 --no-pg
+  # 交叉打包 arm64 外部 PG 独立交付包（不含本地 PG 镜像与容器）
+  ./scripts/build.sh --platform arm64 --tag v1.0.0-arm64 --pg external
 
-  # 一次打包 amd64 与 arm64 两份离线包并压缩
-  ./scripts/build.sh --platform all --tag v1.0.0 --gzip
+  # 一次打包双平台内置 PG 交付包并压缩镜像
+  ./scripts/build.sh --platform all --tag v1.0.0 --pg bundled --gzip
 EOF
 }
 
@@ -77,32 +83,14 @@ while [[ $# -gt 0 ]]; do
       PLATFORM="$2"
       shift 2
       ;;
-    -i|--image)
-      [[ $# -ge 2 ]] || { echo "[ERROR] --image 需要指定镜像名" >&2; exit 2; }
-      IMAGE_NAME="$2"
-      shift 2
-      ;;
     -t|--tag)
       [[ $# -ge 2 ]] || { echo "[ERROR] --tag 需要指定镜像标签" >&2; exit 2; }
       IMAGE_TAG="$2"
       shift 2
       ;;
-    --pg-image)
-      [[ $# -ge 2 ]] || { echo "[ERROR] --pg-image 需要指定 PostgreSQL 镜像" >&2; exit 2; }
-      PG_IMAGE="$2"
-      shift 2
-      ;;
-    --include-pg)
-      INCLUDE_PG=true
-      shift
-      ;;
-    --no-pg)
-      INCLUDE_PG=false
-      shift
-      ;;
-    -o|--output-dir)
-      [[ $# -ge 2 ]] || { echo "[ERROR] --output-dir 需要指定目录" >&2; exit 2; }
-      OUTPUT_DIR="$2"
+    --pg)
+      [[ $# -ge 2 ]] || { echo "[ERROR] --pg 需要指定 bundled 或 external" >&2; exit 2; }
+      PG_MODE="$2"
       shift 2
       ;;
     --gzip)
@@ -116,11 +104,6 @@ while [[ $# -gt 0 ]]; do
     --skip-smoke)
       RUN_SMOKE=false
       shift
-      ;;
-    --smoke-timeout)
-      [[ $# -ge 2 ]] || { echo "[ERROR] --smoke-timeout 需要指定秒数" >&2; exit 2; }
-      SMOKE_TIMEOUT="$2"
-      shift 2
       ;;
     -h|--help)
       usage
@@ -144,6 +127,14 @@ case "${PLATFORM}" in
   amd64|arm64|all) ;;
   *)
     echo "[ERROR] 不支持的平台参数: ${PLATFORM}，仅允许 amd64、arm64 或 all" >&2
+    exit 2
+    ;;
+esac
+
+case "${PG_MODE}" in
+  bundled|external) ;;
+  *)
+    echo "[ERROR] 不支持的 --pg 模式: ${PG_MODE}，仅允许 bundled 或 external" >&2
     exit 2
     ;;
 esac
@@ -177,6 +168,88 @@ resolve_tag_for_arch() {
     echo "${IMAGE_TAG}-${arch}"
   else
     echo "${IMAGE_TAG}"
+  fi
+}
+
+resolve_bundle_name() {
+  local safe_tag="$1"
+  local arch="$2"
+  # tag 已以架构名结尾时不再重复拼接架构后缀
+  if [[ "${safe_tag}" == "${arch}" || "${safe_tag}" == *"-${arch}" ]]; then
+    echo "${IMAGE_NAME}-${safe_tag}-${PG_MODE}"
+  else
+    echo "${IMAGE_NAME}-${safe_tag}-${arch}-${PG_MODE}"
+  fi
+}
+
+resolve_compose_source() {
+  local arch="$1"
+  if [[ "${PG_MODE}" == "external" ]]; then
+    if [[ "${arch}" == "arm64" ]]; then
+      echo "docker-compose.external-pg.arm64.yml"
+    else
+      echo "docker-compose.external-pg.yml"
+    fi
+  else
+    if [[ "${arch}" == "arm64" ]]; then
+      echo "docker-compose.arm64.yml"
+    else
+      echo "docker-compose.yml"
+    fi
+  fi
+}
+
+render_env_template() {
+  local src="$1"
+  local dst="$2"
+  local app_image="$3"
+  local pg_image="$4"
+  local pg_mode="$5"
+
+  awk -v app_image="${app_image}" -v pg_image="${pg_image}" -v pg_mode="${pg_mode}" '
+    /^APP_IMAGE=/ {
+      print "APP_IMAGE=" app_image
+      next
+    }
+    pg_mode == "bundled" && /^PG_IMAGE=/ {
+      print "PG_IMAGE=" pg_image
+      next
+    }
+    pg_mode == "external" && /^# PostgreSQL 镜像名与标签/ {
+      next
+    }
+    pg_mode == "external" && /^PG_IMAGE=/ {
+      next
+    }
+    pg_mode == "external" && /^# PG 主机地址/ {
+      print "# PG 主机地址（外部数据库 IP 或域名；如已填写上方 DATABASE_URL 可留空）"
+      next
+    }
+    pg_mode == "external" && /^PG_HOST=/ {
+      print "PG_HOST="
+      next
+    }
+    { print }
+  ' "${src}" > "${dst}"
+  chmod 644 "${dst}"
+}
+
+ensure_pg_image_for_arch() {
+  local arch="$1"
+  local target_platform="linux/${arch}"
+  local existing_arch=""
+  existing_arch="$(docker image inspect -f '{% raw %}{{.Architecture}}{% endraw %}' "${PG_IMAGE}" 2>/dev/null || true)"
+  if [[ "${existing_arch}" == "${arch}" ]]; then
+    echo "[INFO] 复用本地目标平台 PostgreSQL 镜像: ${PG_IMAGE} (${target_platform})"
+    return 0
+  fi
+  echo "[INFO] 正在拉取目标平台 PostgreSQL 镜像: ${PG_IMAGE} (${target_platform})"
+  docker pull --platform "${target_platform}" "${PG_IMAGE}"
+  local pg_arch
+  pg_arch="$(docker image inspect -f '{% raw %}{{.Architecture}}{% endraw %}' "${PG_IMAGE}")"
+  if [[ "${pg_arch}" != "${arch}" ]]; then
+    echo "[ERROR] PostgreSQL 镜像架构不匹配: 期望 ${arch}，实际 ${pg_arch}" >&2
+    return 1
   fi
 }
 
@@ -357,11 +430,11 @@ smoke_test_image() {
 build_and_export_arch() {
   local arch="$1"
   local dockerfile="Dockerfile"
-  local compose_file="docker-compose.yml"
   if [[ "${arch}" == "arm64" ]]; then
     dockerfile="Dockerfile.arm64"
-    compose_file="docker-compose.arm64.yml"
   fi
+  local compose_source
+  compose_source="$(resolve_compose_source "${arch}")"
 
   local tag
   tag="$(resolve_tag_for_arch "${arch}")"
@@ -369,7 +442,7 @@ build_and_export_arch() {
   local target_platform="linux/${arch}"
 
   echo "============================================================"
-  echo "[INFO] 开始构建目标平台镜像: ${full_app_image} (${target_platform}, ${dockerfile})"
+  echo "[INFO] 开始构建目标平台镜像: ${full_app_image} (${target_platform}, ${dockerfile}, pg=${PG_MODE})"
   echo "============================================================"
 
   local build_args=(-f "${dockerfile}" -t "${full_app_image}" --platform "${target_platform}")
@@ -401,56 +474,73 @@ build_and_export_arch() {
   fi
 
   local save_images=("${full_app_image}")
-  if [[ "${INCLUDE_PG}" == true ]]; then
-    echo "[INFO] 正在拉取目标平台 PostgreSQL 镜像: ${PG_IMAGE} (${target_platform})"
-    docker pull --platform "${target_platform}" "${PG_IMAGE}"
-    local pg_arch
-    pg_arch="$(docker image inspect -f '{% raw %}{{.Architecture}}{% endraw %}' "${PG_IMAGE}")"
-    if [[ "${pg_arch}" != "${arch}" ]]; then
-      echo "[ERROR] PostgreSQL 镜像架构不匹配: 期望 ${arch}，实际 ${pg_arch}" >&2
-      exit 1
-    fi
+  if [[ "${PG_MODE}" == "bundled" ]]; then
+    ensure_pg_image_for_arch "${arch}"
     save_images+=("${PG_IMAGE}")
   fi
 
   local safe_tag="${tag//\//_}"
-  local suffix="images"
-  if [[ "${INCLUDE_PG}" == false ]]; then
-    suffix="app-only"
+  local bundle_name
+  bundle_name="$(resolve_bundle_name "${safe_tag}" "${arch}")"
+  local bundle_dir="${OUTPUT_DIR}/${bundle_name}"
+  rm -rf "${bundle_dir}"
+  mkdir -p "${bundle_dir}"
+
+  local archive_name="images.tar"
+  if [[ "${USE_GZIP}" == true ]]; then
+    archive_name="images.tar.gz"
   fi
-  local archive_base="${OUTPUT_DIR}/${IMAGE_NAME}-${safe_tag}-${arch}-${suffix}"
-  local archive_path
+  local archive_path="${bundle_dir}/${archive_name}"
 
   if [[ "${USE_GZIP}" == true ]]; then
-    archive_path="${archive_base}.tar.gz"
     echo "[INFO] 正在导出并压缩离线镜像包: ${archive_path}"
     docker save "${save_images[@]}" | gzip -c > "${archive_path}"
   else
-    archive_path="${archive_base}.tar"
     echo "[INFO] 正在导出离线镜像包: ${archive_path}"
     docker save -o "${archive_path}" "${save_images[@]}"
   fi
-
   chmod 644 "${archive_path}"
 
+  cp "${PROJECT_ROOT}/${compose_source}" "${bundle_dir}/docker-compose.yml"
+  chmod 644 "${bundle_dir}/docker-compose.yml"
+  render_env_template \
+    "${PROJECT_ROOT}/.env.docker.example" \
+    "${bundle_dir}/.env.docker.example" \
+    "${full_app_image}" \
+    "${PG_IMAGE}" \
+    "${PG_MODE}"
+
+  local abs_bundle_dir
+  abs_bundle_dir="$(cd "${bundle_dir}" && pwd)"
   local size_human
   size_human="$(du -h "${archive_path}" | cut -f1)"
+  BUILT_BUNDLES+=("${abs_bundle_dir}")
+
   echo ""
-  echo "[OK] 离线包构建完成: ${archive_path} (${size_human})"
+  echo "[OK] 离线交付目录生成完成: ${abs_bundle_dir}"
   echo "[OK] 包含镜像: ${save_images[*]}"
+  echo "[OK] 交付文件:"
+  echo "     - ${archive_name} (${size_human})"
+  echo "     - docker-compose.yml (来源: ${compose_source})"
+  echo "     - .env.docker.example (已预填 APP_IMAGE=${full_app_image})"
   echo ""
-  echo "目标机 (${arch}) 部署步骤:"
+  echo "目标机 (${arch} / pg=${PG_MODE}) 部署步骤:"
+  echo "  1. 拷贝交付目录到目标机并加载镜像:"
+  echo "       cd ${bundle_name}"
   if [[ "${USE_GZIP}" == true ]]; then
-    echo "  1. 加载镜像: gunzip -c $(basename "${archive_path}") | docker load"
+    echo "       gunzip -c ${archive_name} | docker load"
   else
-    echo "  1. 加载镜像: docker load -i $(basename "${archive_path}")"
+    echo "       docker load -i ${archive_name}"
   fi
-  echo "  2. 配置 .env.docker（确保包含以下镜像配置）:"
-  echo "       APP_IMAGE=${full_app_image}"
-  if [[ "${INCLUDE_PG}" == true ]]; then
-    echo "       PG_IMAGE=${PG_IMAGE}"
+  echo "  2. 初始化配置:"
+  echo "       cp .env.docker.example .env.docker"
+  if [[ "${PG_MODE}" == "external" ]]; then
+    echo "       # 编辑 .env.docker，填写外部 DATABASE_URL（或 PG_HOST/PG_PORT/PG_USER/PG_PASSWORD/PG_DB）及模型密钥"
+  else
+    echo "       # 编辑 .env.docker，按需修改数据库密码及模型密钥"
   fi
-  echo "  3. 启动服务: docker compose --env-file .env.docker -f ${compose_file} up -d --no-build"
+  echo "  3. 启动服务:"
+  echo "       docker compose --env-file .env.docker up -d --no-build"
   echo ""
 }
 
@@ -460,3 +550,10 @@ if [[ "${PLATFORM}" == "all" ]]; then
 else
   build_and_export_arch "${PLATFORM}"
 fi
+
+echo "============================================================"
+echo "[SUMMARY] 本次打包产物位置:"
+for dir in "${BUILT_BUNDLES[@]}"; do
+  echo "  - ${dir}"
+done
+echo "============================================================"

@@ -7,6 +7,7 @@ from infrastructure.ai.docs import (
     download_file,
     extract_docx_text,
     format_excel_sheets_text,
+    open_docx_document,
     read_excel_sheets,
     validate_file_url,
 )
@@ -60,6 +61,7 @@ __all__ = [
     "load_prompt",
 {%- if include_rag %}
     "merge_rank_hits",
+    "open_docx_document",
     "read_excel_sheets",
 {%- endif %}
     "render_prompt",

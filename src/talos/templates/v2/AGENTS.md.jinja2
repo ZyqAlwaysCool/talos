@@ -58,7 +58,7 @@ This service may be scheduled by an upstream orchestrator / Main Agent as a sub-
 - Keep a **constrained solution space**: strictly follow the fixed layered dependency direction enforced by `tests/contract/test_architecture_gates.py`, and match sibling domain topology (`__init__.py` + `schemas.py` + `graph.py`) instead of inventing ad-hoc layouts.
 - **Strong typing & parse at the boundary**: avoid `Any` and untyped `dict[str, Any]` bags inside internal flows. Parse HTTP inputs, persisted task metadata (`*TaskMetadata`), and external payloads once at the boundary into Pydantic models, and preserve exact `Graph[State, Deps, Input, Output]` signatures.
 - Keep deterministic logic (math, dates, parsing, rules, statistics) in deterministic Python code and reserve LLM calls for semantic understanding and generation.
-- Target Python 3.10 compatibility (`requires-python = ">=3.10"`).
+- Target Python 3.11 compatibility (`requires-python = ">=3.11"`).
 - Maintain end-to-end observability via `trace_id` and `task_id` across API, queue, worker, and external I/O. Never log credentials, tokens, or sensitive URL query strings.
 
 ## Verification & Commands
@@ -74,5 +74,5 @@ uv run pytest tests/contract tests/unit -q
 
 ## Dependencies & Dual-Platform Compatibility
 
-- Production dependencies must install from prebuilt wheels on both `linux/amd64` and `linux/arm64` (Python 3.10). Do not introduce `apt-get`, `gcc`, or native build toolchains into `Dockerfile` / `Dockerfile.arm64`.
-- Keep `Dockerfile` / `Dockerfile.arm64` and `docker-compose.yml` / `docker-compose.arm64.yml` symmetric (only base image / `platform` / `dockerfile` fields may differ).
+- Production dependencies must install from prebuilt wheels on both `linux/amd64` and `linux/arm64` (Python 3.11). Do not introduce `apt-get`, `gcc`, or native build toolchains into `Dockerfile` / `Dockerfile.arm64`.
+- Keep `Dockerfile` / `Dockerfile.arm64` and `docker-compose[.external-pg].yml` / `docker-compose[.external-pg].arm64.yml` symmetric (only base image / `platform` / `dockerfile` fields may differ).

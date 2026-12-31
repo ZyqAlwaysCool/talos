@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from enum import Enum
 from typing import Any, Literal
 
@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 
 
 def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def _utc_timestamp() -> int:
@@ -108,7 +108,7 @@ class AuthUser(BaseModel):
 
 def generate_task_id(prefix: str = "task") -> str:
     """按 UTC 时间生成 `{prefix}_{YYYYMMDD}_{HHMMSS}_{uuid8}` 格式的任务 ID。"""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     suffix = uuid.uuid4().hex[:8]
     return f"{prefix}_{now:%Y%m%d}_{now:%H%M%S}_{suffix}"
 

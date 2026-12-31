@@ -27,9 +27,6 @@ services:
     restart: "no"
     command: ["alembic", "upgrade", "head"]
     env_file: .env.docker
-    environment:
-      PG_HOST: postgres
-      TZ: ${TZ:-Asia/Shanghai}
     depends_on:
       postgres:
         condition: service_healthy
@@ -44,9 +41,6 @@ services:
     restart: unless-stopped
     command: ["python", "main.py"]
     env_file: .env.docker
-    environment:
-      PG_HOST: postgres
-      TZ: ${TZ:-Asia/Shanghai}
     ports:
       - "${API_PORT:-{{ server_port }}}:{{ server_port }}"
     volumes:
@@ -73,10 +67,6 @@ services:
     restart: unless-stopped
     command: ["python", "worker_main.py"]
     env_file: .env.docker
-    environment:
-      PG_HOST: postgres
-      TZ: ${TZ:-Asia/Shanghai}
-      WORKER_QUEUES: ${WORKER_QUEUES:-{{ worker_queues }}}
     volumes:
       - ./deploy_docker/logs:/app/logs
       - ./deploy_docker/data:/app/data

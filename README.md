@@ -10,7 +10,7 @@ An AI Agent project scaffolding tool — rapidly generate clean-architecture AI 
 
 ## Prerequisites
 
-- Python 3.10+
+- Python 3.11+
 - [uv](https://docs.astral.sh/uv/getting-started/installation/) — Python package manager
 - PostgreSQL 16 (or Docker / Docker Compose)
 
@@ -164,9 +164,9 @@ docker compose --env-file .env.docker up -d
 # ARM64 deployment
 docker compose --env-file .env.docker -f docker-compose.arm64.yml up -d
 
-# Build + temporary-container smoke test (/health + Worker) + export offline tar
-./scripts/build.sh --platform amd64 --tag v1.0.0
-./scripts/build.sh --platform arm64 --tag v1.0.0-arm64 --no-pg
+# Build + temporary-container smoke test (/health + Worker) + export self-contained dist/<bundle_dir>/
+./scripts/build.sh --platform amd64 --tag v1.0.0 --pg bundled
+./scripts/build.sh --platform arm64 --tag v1.0.0-arm64 --pg external
 ```
 
 ## Logs

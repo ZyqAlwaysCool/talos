@@ -4,16 +4,15 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from types import TracebackType
-from typing import Any, cast
+from typing import Any, Self, cast
 
 import procrastinate
 from loguru import logger
 from procrastinate import JobContext, RetryDecision
 from procrastinate.jobs import Job
 from psycopg import AsyncConnection
-from typing_extensions import Self
 
 from domain.errors import NonRetryableError
 from infrastructure.database.pool import DatabasePool, as_sql
@@ -37,7 +36,7 @@ class ExponentialBackoffRetryStrategy(procrastinate.BaseRetryStrategy):
         if job.attempts + 1 >= self.max_attempts:
             return None
         delay_seconds = self.base_seconds * (2 ** max(job.attempts, 0))
-        retry_at = datetime.now(timezone.utc) + timedelta(seconds=delay_seconds)
+        retry_at = datetime.now(UTC) + timedelta(seconds=delay_seconds)
         return RetryDecision(retry_at=retry_at)
 
 

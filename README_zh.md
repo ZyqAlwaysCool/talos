@@ -10,7 +10,7 @@ AI Agent 项目脚手架 — 快速生成基于 **PostgreSQL 16 + Procrastinate 
 
 ## 前置要求
 
-- Python 3.10+
+- Python 3.11+
 - [uv](https://docs.astral.sh/uv/getting-started/installation/)（Python 包管理器）
 - PostgreSQL 16（或 Docker / Docker Compose）
 
@@ -164,9 +164,9 @@ docker compose --env-file .env.docker up -d
 # ARM64 环境部署
 docker compose --env-file .env.docker -f docker-compose.arm64.yml up -d
 
-# 构建镜像 + 自动拉起临时容器验证 /health 与 Worker + 导出离线 tar 包
-./scripts/build.sh --platform amd64 --tag v1.0.0
-./scripts/build.sh --platform arm64 --tag v1.0.0-arm64 --no-pg
+# 构建镜像 + 自动拉起临时容器验证 /health 与 Worker + 导出自包含离线交付目录 dist/<bundle_dir>/
+./scripts/build.sh --platform amd64 --tag v1.0.0 --pg bundled
+./scripts/build.sh --platform arm64 --tag v1.0.0-arm64 --pg external
 ```
 
 ## 日志

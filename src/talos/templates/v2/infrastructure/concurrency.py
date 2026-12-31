@@ -6,6 +6,8 @@ import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, Literal, ParamSpec, TypeVar, overload
 
+import anyio
+
 T = TypeVar("T")
 R = TypeVar("R")
 P = ParamSpec("P")
@@ -31,6 +33,14 @@ async def run_bounded(
 ) -> list[R | BaseException]: ...
 
 
+def _unwrap_exception_group(exc: BaseException) -> BaseException:
+    """递归提取 AnyIO TaskGroup 包装的首个原始异常，保持上游异常类型判定一致。"""
+    current = exc
+    while isinstance(current, BaseExceptionGroup) and current.exceptions:
+        current = current.exceptions[0]
+    return current
+
+
 async def run_bounded(
     items: Sequence[T],
     worker: Callable[[T], Awaitable[R]],
@@ -40,8 +50,9 @@ async def run_bounded(
 ) -> list[Any]:
     """以最多 `limit` 个并发任务执行 `worker`，按 `items` 原始顺序返回结果。
 
-    当 `return_exceptions=False` 且任一子任务异常时，会取消并等待其余未完成任务，
-    避免遗留孤儿协程。
+    使用 `anyio.create_task_group()` 保持与 `pydantic_graph` / `httpcore` 同一套
+    CancelScope 取消树，避免外层取消时 `httpcore.AsyncShieldCancellation` 失效导致连接泄漏；
+    当 `return_exceptions=False` 且任一子任务异常时，取消并等待其余任务收尾后再抛出首个异常。
     """
     if limit < 1:
         raise ValueError("limit must be >= 1")
@@ -49,46 +60,31 @@ async def run_bounded(
     if not item_list:
         return []
 
-    semaphore = asyncio.Semaphore(limit)
+    results: list[Any] = [None] * len(item_list)
+    semaphore = anyio.Semaphore(limit)
 
-    async def run_one(item: T) -> R:
+    async def run_one(index: int, item: T) -> None:
         async with semaphore:
-            return await worker(item)
+            if not return_exceptions:
+                results[index] = await worker(item)
+                return
+            try:
+                results[index] = await worker(item)
+            except Exception as exc:  # noqa: BLE001 - return_exceptions=True 收集业务异常但不吞掉取消
+                results[index] = exc
 
-    tasks: list[asyncio.Task[R]] = [
-        asyncio.create_task(run_one(item)) for item in item_list
-    ]
-
-    if return_exceptions:
-        return list(await asyncio.gather(*tasks, return_exceptions=True))
-
+    first_error: BaseException | None = None
     try:
-        await _wait_all_or_fail(tasks)
-    finally:
-        for task in tasks:
-            if not task.done():
-                task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        async with anyio.create_task_group() as tg:
+            for idx, item in enumerate(item_list):
+                tg.start_soon(run_one, idx, item)
+    except BaseExceptionGroup as eg:
+        first_error = _unwrap_exception_group(eg)
 
-    return [task.result() for task in tasks]
+    if first_error is not None:
+        raise first_error
 
-
-async def _wait_all_or_fail(tasks: list[asyncio.Task[Any]]) -> None:
-    pending: set[asyncio.Task[Any]] = set(tasks)
-    while pending:
-        done, pending = await asyncio.wait(
-            pending, return_when=asyncio.FIRST_COMPLETED
-        )
-        for finished in done:
-            _raise_if_failed(finished)
-
-
-def _raise_if_failed(task: asyncio.Task[Any]) -> None:
-    if task.cancelled():
-        raise asyncio.CancelledError()
-    exc = task.exception()
-    if exc is not None:
-        raise exc
+    return results
 
 
 async def run_blocking(

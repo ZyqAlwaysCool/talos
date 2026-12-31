@@ -502,7 +502,7 @@ class ThinkingStreamService:
     async def _wait_for_wake(wake_event: asyncio.Event, timeout: float) -> None:
         try:
             await asyncio.wait_for(wake_event.wait(), timeout=timeout)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             return
 
     def _message_event(

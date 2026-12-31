@@ -5,12 +5,15 @@ from __future__ import annotations
 import os
 import re
 import time
+import zipfile
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import parse_qs, urlparse
 
 import httpx
 from docx import Document as DocxDocument
+from docx.document import Document as DocxDocumentObject
+from docx.opc.exceptions import OpcError
 from docx.oxml.ns import qn
 from docx.oxml.table import CT_Tbl
 from docx.oxml.text.paragraph import CT_P
@@ -18,7 +21,7 @@ from docx.table import Table, _Cell
 from docx.text.paragraph import Paragraph
 from loguru import logger
 
-from domain.errors import FILE_ERROR_TOO_LARGE, BusinessError
+from domain.errors import FILE_ERROR_TOO_LARGE, BusinessError, NonRetryableError
 from infrastructure.concurrency import run_blocking
 
 _DOWNLOAD_CHUNK_SIZE = 64 * 1024
@@ -128,9 +131,23 @@ def _format_docx_paragraph(para: Paragraph) -> str:
     return text
 
 
+def open_docx_document(file_path: str | Path) -> DocxDocumentObject:
+    """打开并校验 .docx 文档，将确定性格式错误或非标准文件转为不可重试异常。"""
+    path = Path(file_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"docx file not found: {path}")
+    try:
+        return DocxDocument(str(path))
+    except (OpcError, zipfile.BadZipFile, KeyError, ValueError) as exc:
+        raise NonRetryableError(
+            "文件不是有效的 .docx 文档（可能为旧版 .doc 改名、加密文档、Strict OOXML 或文件损坏），"
+            f"请使用 Word 重新另存为标准 .docx 后重试：{exc}"
+        ) from exc
+
+
 def _extract_docx_sync(file_path: Path) -> str:
     """按文档原始顺序同步提取保留标题层级与清洗后表格的保真文本。"""
-    doc = DocxDocument(str(file_path))
+    doc = open_docx_document(file_path)
     parts: list[str] = []
     for child in doc.element.body:
         if isinstance(child, CT_P):

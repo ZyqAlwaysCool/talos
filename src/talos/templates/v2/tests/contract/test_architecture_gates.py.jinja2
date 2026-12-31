@@ -14,6 +14,11 @@ EXPECTED_SERVICES = {
     "{{ project_kebab }}-api",
     "{{ project_kebab }}-worker",
 }
+EXPECTED_EXTERNAL_PG_SERVICES = {
+    "migrate",
+    "{{ project_kebab }}-api",
+    "{{ project_kebab }}-worker",
+}
 BANNED_ASYNC_NAMES = {
     "asyncio.create_task": "asyncio.create_task",
     "asyncio.Semaphore": "asyncio.Semaphore",
@@ -96,7 +101,8 @@ def test_compose_files_are_symmetric_and_pure() -> None:
     assert "dockerfile: Dockerfile.arm64\n" in arm_text
     assert "platform: linux/amd64" in amd_text and "platform: linux/arm64" in arm_text
 
-    for text in (amd_text, arm_text):
+    app_services = ("migrate", "{{ project_kebab }}-api", "{{ project_kebab }}-worker")
+    for text, services in ((amd_text, amd_services), (arm_text, arm_services)):
         assert 'command: ["alembic", "upgrade", "head"]' in text
         assert 'command: ["python", "main.py"]' in text
         assert 'command: ["python", "worker_main.py"]' in text
@@ -106,14 +112,95 @@ def test_compose_files_are_symmetric_and_pure() -> None:
         assert "./deploy_docker/data:/app/data" in text
         assert "./deploy_docker/pg_data:/var/lib/postgresql/data" in text
         assert "urllib.request.urlopen('http://127.0.0.1:{{ server_port }}/health'" in text
-        assert "WORKER_QUEUES: ${WORKER_QUEUES:-{{ worker_queues }}}" in text
+        # 业务服务统一由 .env.docker 单一来源注入配置，禁止在 environment 块中重复定义或覆盖
+        for svc in app_services:
+            svc_body = "\n".join(services[svc])
+            assert "env_file: .env.docker" in svc_body
+            assert "environment:" not in svc_body
+
+    env_docker_example = (PROJECT_ROOT / ".env.docker.example").read_text(encoding="utf-8")
+    for required_line in (
+        "PG_HOST=postgres",
+        "TZ=Asia/Shanghai",
+        "WORKER_QUEUES={{ worker_queues }}",
+    ):
+        assert required_line in env_docker_example
+    assert "\nSERVER_PORT=" not in env_docker_example
+
+    dockerignore_lines = {
+        line.strip()
+        for line in (PROJECT_ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+    }
+    assert {".env", ".env.local", ".env.docker", "dist/"} <= dockerignore_lines
+
+
+def _strip_postgres_dependency(lines: list[str]) -> list[str]:
+    """剔除内置 PG 编排中对 postgres 服务的 depends_on 声明，用于与外部 PG 编排逐行比对。"""
+    result: list[str] = []
+    idx = 0
+    while idx < len(lines):
+        stripped = lines[idx].strip()
+        if stripped == "postgres:":
+            idx += 1
+            if idx < len(lines) and lines[idx].strip() == "condition: service_healthy":
+                idx += 1
+            continue
+        result.append(lines[idx])
+        idx += 1
+
+    if result and result[-1].strip() == "depends_on:":
+        result.pop()
+    return result
+
+
+def test_external_pg_compose_files_are_symmetric_and_consistent() -> None:
+    """校验外部 PG 双平台编排对称，且业务服务配置与内置 PG 编排保持严格一致。"""
+    amd_bundled = _parse_services((PROJECT_ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+    arm_bundled = _parse_services(
+        (PROJECT_ROOT / "docker-compose.arm64.yml").read_text(encoding="utf-8")
+    )
+    amd_ext_text = (PROJECT_ROOT / "docker-compose.external-pg.yml").read_text(encoding="utf-8")
+    arm_ext_text = (PROJECT_ROOT / "docker-compose.external-pg.arm64.yml").read_text(
+        encoding="utf-8"
+    )
+    amd_ext = _parse_services(amd_ext_text)
+    arm_ext = _parse_services(arm_ext_text)
+
+    assert set(amd_ext) == EXPECTED_EXTERNAL_PG_SERVICES
+    assert set(arm_ext) == EXPECTED_EXTERNAL_PG_SERVICES
+
+    for name in EXPECTED_EXTERNAL_PG_SERVICES:
+        assert _normalize_platform_lines(amd_ext[name]) == _normalize_platform_lines(
+            arm_ext[name]
+        ), f"external-pg service {name} differs between amd64 and arm64 compose files"
+        assert amd_ext[name] == _strip_postgres_dependency(amd_bundled[name]), (
+            f"amd64 external-pg service {name} drifted from docker-compose.yml"
+        )
+        assert arm_ext[name] == _strip_postgres_dependency(arm_bundled[name]), (
+            f"arm64 external-pg service {name} drifted from docker-compose.arm64.yml"
+        )
+
+    assert "dockerfile: Dockerfile\n" in amd_ext_text
+    assert "dockerfile: Dockerfile.arm64\n" not in amd_ext_text
+    assert "dockerfile: Dockerfile.arm64\n" in arm_ext_text
+    assert "platform: linux/amd64" in amd_ext_text and "platform: linux/arm64" in arm_ext_text
+
+    for text, services in ((amd_ext_text, amd_ext), (arm_ext_text, arm_ext)):
+        lowered = text.lower()
+        for forbidden in ("prometheus", "grafana", "mongo", "redis"):
+            assert forbidden not in lowered
+        assert "postgres:" not in text
+        for svc in EXPECTED_EXTERNAL_PG_SERVICES:
+            svc_body = "\n".join(services[svc])
+            assert "env_file: .env.docker" in svc_body
+            assert "environment:" not in svc_body
 
 
 def test_dockerfiles_are_symmetric() -> None:
     amd_lines = (PROJECT_ROOT / "Dockerfile").read_text(encoding="utf-8").splitlines()
     arm_lines = (PROJECT_ROOT / "Dockerfile.arm64").read_text(encoding="utf-8").splitlines()
-    assert amd_lines[0] == "FROM python:3.10-slim"
-    assert arm_lines[0] == "FROM arm64v8/python:3.10-slim"
+    assert amd_lines[0] == "FROM python:3.11-slim"
+    assert arm_lines[0] == "FROM arm64v8/python:3.11-slim"
     assert amd_lines[1:] == arm_lines[1:]
     joined = "\n".join(amd_lines)
     for required in (

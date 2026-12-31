@@ -7,7 +7,7 @@ AI Agent backend service scaffolded by **Talos**, powered by **PostgreSQL 16 + P
 - **Single-component infrastructure**: PostgreSQL 16 handles task state, transactional job queueing (Procrastinate), checkpoints, and real-time thinking SSE events (`LISTEN/NOTIFY`).
 - **Fixed 5-layer topology**: `api/` → `application/` → `domain/` ← `infrastructure/`, with isolated business domains under `agent/`.
 - **Unified concurrency**: `run_bounded` and `run_blocking` from `infrastructure/concurrency.py`.
-- **Dual-platform ready**: symmetric `Dockerfile` / `Dockerfile.arm64` and `docker-compose.yml` / `docker-compose.arm64.yml` (`TZ=Asia/Shanghai`).
+- **Dual-platform ready**: symmetric `Dockerfile` / `Dockerfile.arm64` (Python 3.11) and `docker-compose[.external-pg][.arm64].yml` (`TZ=Asia/Shanghai`).
 
 ## Quick Start (Local)
 
@@ -40,16 +40,16 @@ curl "http://127.0.0.1:{{ server_port }}/agents/task/query?task_id=<task_id>"
 ## Docker Deployment & Offline Packaging
 
 ```bash
-# Run with Docker Compose (amd64)
+# Run with Docker Compose (amd64, bundled PG)
 cp .env.docker.example .env.docker
 docker compose --env-file .env.docker up -d
 
-# Run on arm64
+# Run on arm64 (bundled PG)
 docker compose --env-file .env.docker -f docker-compose.arm64.yml up -d
 
-# Build + temporary-container smoke test + export offline tar package
-./scripts/build.sh --platform amd64 --tag v1.0.0
-./scripts/build.sh --platform arm64 --tag v1.0.0-arm64 --no-pg
+# Build + temporary-container smoke test + export self-contained dist/<bundle_dir>/
+./scripts/build.sh --platform amd64 --tag v1.0.0 --pg bundled
+./scripts/build.sh --platform arm64 --tag v1.0.0-arm64 --pg external
 ```
 
 ## Add a New Agent

@@ -2,12 +2,12 @@
 name = "{{ project_slug }}"
 version = "0.1.0"
 description = "{{ project_name }} — AI Agent backend powered by PostgreSQL 16 + Procrastinate"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.128.0",
     "uvicorn[standard]>=0.34.0",
     "psycopg[binary,pool]>=3.2.0",
-    "procrastinate>=3.0.0",
+    "procrastinate>=3.11.0,<3.12.0",
     "alembic>=1.14.0",
     "pydantic-settings>=2.7.0",
     "httpx>=0.28.0",
@@ -42,9 +42,9 @@ filterwarnings = [
 
 [tool.ruff]
 line-length = 100
-target-version = "py310"
+target-version = "py311"
 
 [tool.pyright]
-pythonVersion = "3.10"
+pythonVersion = "3.11"
 typeCheckingMode = "basic"
 include = ["api", "application", "domain", "infrastructure", "agent", "tests"]

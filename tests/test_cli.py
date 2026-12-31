@@ -191,8 +191,12 @@ def test_generate_minimal_project(tmp_path: Path) -> None:
         assert (project_dir / "AGENTS.md").is_file()
         assert (project_dir / "Dockerfile").is_file()
         assert (project_dir / "Dockerfile.arm64").is_file()
+        assert (project_dir / ".dockerignore").is_file()
         assert (project_dir / "docker-compose.yml").is_file()
         assert (project_dir / "docker-compose.arm64.yml").is_file()
+        assert (project_dir / "docker-compose.external-pg.yml").is_file()
+        assert (project_dir / "docker-compose.external-pg.arm64.yml").is_file()
+        assert (project_dir / "tests" / "unit" / "test_concurrency.py").is_file()
         assert (project_dir / "migrations" / "versions" / "0001_initial_schema.py").is_file()
         assert (project_dir / "domain" / "ports.py").is_file()
         assert (project_dir / "infrastructure" / "concurrency.py").is_file()
@@ -234,7 +238,8 @@ def test_generate_minimal_project(tmp_path: Path) -> None:
         compose = (project_dir / "docker-compose.yml").read_text(encoding="utf-8")
         assert "my-minimal-agent-api:" in compose
         assert "${API_PORT:-18888}:18888" in compose
-        assert "TZ: ${TZ:-Asia/Shanghai}" in compose
+        assert "env_file: .env.docker" in compose
+        assert "PG_HOST: postgres" not in compose
 
         _assert_generated_project_clean(project_dir)
     finally:

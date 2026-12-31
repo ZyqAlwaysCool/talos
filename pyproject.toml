@@ -3,7 +3,7 @@ name = "talos"
 version = "0.2.0"
 description = "AI Agent 脚手架工具 — 快速生成基于 PostgreSQL 16 + Procrastinate + pydantic-ai 的 AI Agent 后端项目"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
     "typer>=0.15.0",
     "questionary>=2.1.0",
@@ -18,8 +18,11 @@ talos = "talos.cli:app"
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
 [tool.ruff]
-target-version = "py310"
+target-version = "py311"
 line-length = 100
 extend-exclude = ["src/talos/templates"]
 
@@ -27,7 +30,7 @@ extend-exclude = ["src/talos/templates"]
 select = ["E", "F", "I", "N", "UP"]
 
 [tool.pyright]
-pythonVersion = "3.10"
+pythonVersion = "3.11"
 typeCheckingMode = "basic"
 include = ["src"]
 exclude = ["tests", "src/talos/templates"]

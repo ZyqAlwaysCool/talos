@@ -8,7 +8,7 @@ import hmac
 import json
 import secrets
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
@@ -103,7 +103,7 @@ class AuthService:
             return None, None, AUTH_ERROR_USER_ALREADY_EXISTS
 
         password = secrets.token_urlsafe(12)
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         user = AuthUser(
             user_id=f"user_{uuid4().hex}",
             username=username,
@@ -127,7 +127,7 @@ class AuthService:
         if not verify_password(password, user.password_hash):
             return None
 
-        expires_at = datetime.now(timezone.utc) + timedelta(
+        expires_at = datetime.now(UTC) + timedelta(
             hours=self._token_expire_hours
         )
         payload: dict[str, Any] = {

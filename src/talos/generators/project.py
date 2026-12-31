@@ -14,7 +14,9 @@ from rich.console import Console
 console = Console()
 
 VALID_TEMPLATES = frozenset({"minimal", "standard", "full"})
-_ALLOWED_DOTFILES = frozenset({".gitignore", ".env.example", ".env.docker.example"})
+_ALLOWED_DOTFILES = frozenset(
+    {".gitignore", ".dockerignore", ".env.example", ".env.docker.example"}
+)
 _NON_ALNUM_RE = re.compile(r"[^a-zA-Z0-9]+")
 
 
@@ -190,10 +192,11 @@ def _print_next_steps(project_name: str, target_dir: Path, *, llm_configured: bo
     else:
         console.print("  cp .env.example .env.local  # 填入 PostgreSQL / LLM 配置")
         console.print("  ./scripts/start.sh          # 自动建库迁移并启动 API + Worker")
-    console.print("\n[dim]或使用 Docker Compose (amd64 / arm64):[/dim]")
+    console.print("\n[dim]或使用 Docker Compose (amd64 / arm64, 支持 --pg bundled|external):[/dim]")
     console.print("  cp .env.docker.example .env.docker")
     console.print("  docker compose --env-file .env.docker up -d")
-    console.print("  ./scripts/build.sh --platform arm64 --tag v1.0.0-arm64")
+    console.print("  ./scripts/build.sh --platform amd64 --tag v1.0.0 --pg bundled")
+    console.print("  ./scripts/build.sh --platform arm64 --tag v1.0.0-arm64 --pg external")
 
 
 def _render_directory(

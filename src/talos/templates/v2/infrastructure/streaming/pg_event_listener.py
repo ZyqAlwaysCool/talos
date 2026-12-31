@@ -51,7 +51,7 @@ class PgThinkingEventListener:
             await asyncio.wait_for(
                 self._ready.wait(), timeout=self._startup_timeout_seconds
             )
-        except asyncio.TimeoutError:
+        except TimeoutError:
             # 首次连接未就绪时保持后台退避重连，不阻塞调用方启动
             logger.warning("thinking listener startup timed out, retrying in background")
 
